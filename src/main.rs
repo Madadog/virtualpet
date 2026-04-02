@@ -1,9 +1,12 @@
+use crate::rts::recolor_on;
 use animation::{AnimationIndex, SpriteAnimation, SpriteAnimator, tick_animations};
 use bevy::{
     math::NormedVectorSpace, prelude::*, sprite::Anchor, text::FontSmoothing,
     window::WindowResolution,
 };
 use rts::NavigationDestination;
+
+use crate::rts::RtsPlugin;
 
 mod animation;
 mod rts;
@@ -26,6 +29,7 @@ fn main() {
                     ..default()
                 }),
             MeshPickingPlugin,
+            RtsPlugin,
         ))
         .insert_resource(ClearColor(Color::srgb(0.9, 0.9, 0.9)))
         .add_systems(Startup, setup)
@@ -88,31 +92,37 @@ fn setup(mut commands: Commands, asset_server: Res<AssetServer>) {
         Sprite::from_image(asset_server.load("bg/room1.png")),
         Transform::from_xyz(0., 0., 0.),
     ));
-    commands.spawn((
-        Sprite {
-            // anchor: Anchor(Vec2::new(0.0, -0.5)),
-            ..default()
-        },
-        Anchor(Vec2::new(0.0, -0.5)),
-        Transform::from_xyz(0., -30., 1.),
-        NavigationDestination(Some(Vec2::new(30., -70.))),
-        SpriteAnimator::new(vec![
-            SpriteAnimation::new(
-                0.5,
-                vec![
-                    asset_server.load("obj/girl_idle1.png"),
-                    asset_server.load("obj/girl_idle2.png"),
-                ],
-            ),
-            SpriteAnimation::new(
-                0.3,
-                vec![
-                    asset_server.load("obj/girl_walk1.png"),
-                    asset_server.load("obj/girl_walk2.png"),
-                ],
-            ),
-        ]), // Move,
-    ));
+    commands
+        .spawn((
+            Sprite {
+                // anchor: Anchor(Vec2::new(0.0, -0.5)),
+                color: Color::srgb(0.0, 0.0, 1.0),
+                ..default()
+            },
+            Anchor(Vec2::new(0.0, -0.5)),
+            Transform::from_xyz(0., -30., 1.),
+            NavigationDestination(Some(Vec2::new(30., -70.))),
+            SpriteAnimator::new(vec![
+                SpriteAnimation::new(
+                    0.5,
+                    vec![
+                        asset_server.load("obj/girl_idle1.png"),
+                        asset_server.load("obj/girl_idle2.png"),
+                    ],
+                ),
+                SpriteAnimation::new(
+                    0.3,
+                    vec![
+                        asset_server.load("obj/girl_walk1.png"),
+                        asset_server.load("obj/girl_walk2.png"),
+                    ],
+                ),
+            ]), // Move,
+        ))
+        .observe(recolor_on::<Pointer<Over>>(Color::srgb(1.0, 0.0, 0.0)))
+        .observe(recolor_on::<Pointer<Out>>(Color::srgb(0.0, 1.0, 0.0)))
+        .observe(recolor_on::<Pointer<Press>>(Color::srgb(1.0, 1.0, 0.0)))
+        .observe(recolor_on::<Pointer<Release>>(Color::srgb(0.0, 1.0, 1.0)));
     commands.spawn((
         Sprite {
             image: asset_server.load("obj/plate.png"),
