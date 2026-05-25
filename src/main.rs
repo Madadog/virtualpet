@@ -21,7 +21,7 @@ fn main() {
                 .set(ImagePlugin::default_nearest())
                 .set(WindowPlugin {
                     primary_window: Some(Window {
-                        resolution: WindowResolution::new(640.0, 480.0)
+                        resolution: WindowResolution::new(640, 480)
                             .with_scale_factor_override(1.0),
                         title: String::from("Welcome to Virtual Pet!"),
                         ..default()

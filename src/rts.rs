@@ -55,7 +55,7 @@ pub fn add_indicators(
 }
 pub fn recolor_on<E: Debug + Clone + Reflect + EntityEvent>(color: Color) -> impl Fn(On<E>, Query<&mut Sprite>) {
     move |ev, mut sprites| {
-        let Ok(mut sprite) = sprites.get_mut(ev.target()) else {
+        let Ok(mut sprite) = sprites.get_mut(ev.event_target()) else {
             return;
         };
         sprite.color = color;
@@ -76,7 +76,7 @@ fn select_on_press(
     if press.button != PointerButton::Primary {
         return;
     }
-    let target = press.target();
+    let target = press.event_target();
     if !selectable.contains(target) || controller.selected_entity == Some(target) {
         return;
     }
@@ -92,7 +92,6 @@ fn select_on_press(
     }
     controller.selected_entity = Some(target);
     commands.entity(target).insert(RtsSelected);
-    info!("RTS: selected {target:?}"); // TODO: temporary; remove once verified
 }
 
 
