@@ -3,7 +3,7 @@ use animation::{AnimationIndex, SpriteAnimation, SpriteAnimator, tick_animations
 use bevy::prelude::*;
 use bevy::sprite::Anchor;
 use bevy::window::WindowResolution;
-use rts::NavigationDestination;
+use rts::{NavigationDestination, RtsController, Selectable};
 
 use crate::rts::RtsPlugin;
 use crate::virtualpet::VirtualPet;
@@ -41,11 +41,6 @@ fn main() {
         )
         .add_observer(testevent)
         .run();
-}
-
-#[derive(Clone, Debug, Resource)]
-pub struct RtsController {
-    pub selected_entity: Option<Entity>,
 }
 
 #[derive(Clone, Debug, Resource)]
@@ -94,45 +89,20 @@ fn setup(mut commands: Commands, asset_server: Res<AssetServer>) {
         Transform::from_xyz(0., 0., 0.),
     ));
 
-    commands
-        .spawn((
-            Sprite {
-                color: Color::srgb(0.0, 0.0, 1.0),
-                ..default()
-            },
-            Anchor(Vec2::new(0.0, -0.5)),
-            Transform::from_xyz(0., -30., 1.),
-            NavigationDestination(Some(Vec2::new(30., -70.))),
-            SpriteAnimator::new(vec![
-                SpriteAnimation::new(
-                    0.5,
-                    vec![
-                        asset_server.load("obj/girl_idle1.png"),
-                        asset_server.load("obj/girl_idle2.png"),
-                    ],
-                ),
-                SpriteAnimation::new(
-                    0.3,
-                    vec![
-                        asset_server.load("obj/girl_walk1.png"),
-                        asset_server.load("obj/girl_walk2.png"),
-                    ],
-                ),
-            ]),
-            VirtualPet {
-                name: String::from("Virtual Pet"),
-                age: 0.0,
-                max_age: 3600.0,
-                health: 5.0,
-                happiness: 5.0,
-                hunger: 5.0,
-                sleep: 5.0,
-            },
-        ))
-        .observe(recolor_on::<Pointer<Over>>(Color::srgb(1.0, 0.0, 0.0)))
-        .observe(recolor_on::<Pointer<Out>>(Color::srgb(0.0, 1.0, 0.0)))
-        .observe(recolor_on::<Pointer<Press>>(Color::srgb(1.0, 1.0, 0.0)))
-        .observe(recolor_on::<Pointer<Release>>(Color::srgb(0.0, 1.0, 1.0)));
+    spawn_character(
+        &mut commands,
+        &asset_server,
+        "Pochi",
+        Vec2::new(-30.0, -30.0),
+        Color::srgb(0.6, 0.8, 1.0),
+    );
+    spawn_character(
+        &mut commands,
+        &asset_server,
+        "Tama",
+        Vec2::new(40.0, -50.0),
+        Color::srgb(1.0, 0.8, 0.6),
+    );
 
     commands.spawn((
         Sprite {
@@ -159,6 +129,52 @@ fn setup(mut commands: Commands, asset_server: Res<AssetServer>) {
         },
         Transform::from_xyz(0., 0., 0.),
     ));
+}
+
+/// Spawns a selectable character at `position`, tinted with `tint`, with idle
+/// and walking animations and the hover/press recolor feedback.
+fn spawn_character(
+    commands: &mut Commands,
+    asset_server: &AssetServer,
+    name: &str,
+    position: Vec2,
+    tint: Color,
+) {
+    commands
+        .spawn((
+            Sprite {
+                color: tint,
+                ..default()
+            },
+            Anchor(Vec2::new(0.0, -0.5)),
+            Transform::from_xyz(position.x, position.y, 1.0),
+            NavigationDestination(None),
+            Selectable,
+            // Sprites are not pickable unless they carry `Pickable`; without
+            // this the click/hover observers never fire.
+            Pickable::default(),
+            SpriteAnimator::new(vec![
+                SpriteAnimation::new(
+                    0.5,
+                    vec![
+                        asset_server.load("obj/girl_idle1.png"),
+                        asset_server.load("obj/girl_idle2.png"),
+                    ],
+                ),
+                SpriteAnimation::new(
+                    0.3,
+                    vec![
+                        asset_server.load("obj/girl_walk1.png"),
+                        asset_server.load("obj/girl_walk2.png"),
+                    ],
+                ),
+            ]),
+            VirtualPet::new(name.to_string()),
+        ))
+        .observe(recolor_on::<Pointer<Over>>(Color::srgb(1.0, 0.0, 0.0)))
+        .observe(recolor_on::<Pointer<Out>>(Color::srgb(0.0, 1.0, 0.0)))
+        .observe(recolor_on::<Pointer<Press>>(Color::srgb(1.0, 1.0, 0.0)))
+        .observe(recolor_on::<Pointer<Release>>(Color::srgb(0.0, 1.0, 1.0)));
 }
 
 fn sprite_movement(
@@ -236,6 +252,9 @@ fn textbox(asset_server: &AssetServer) -> impl Bundle + use<> {
             justify_content: JustifyContent::Center,
             ..default()
         },
+        // This container fills the whole screen; without IGNORE it would block
+        // picking for every sprite behind it.
+        Pickable::IGNORE,
         children![(
             Button,
             Node {
@@ -282,7 +301,7 @@ fn handle_click(
         .and_then(|cursor| camera.viewport_to_world(camera_transform, cursor).ok())
         .map(|ray| ray.origin.truncate())
     {
-        if mouse_button_input.pressed(MouseButton::Left) {
+        if mouse_button_input.just_pressed(MouseButton::Right) {
             commands.trigger(MoveClick { pos });
         }
     }
@@ -293,11 +312,16 @@ struct MoveClick {
     pos: Vec2,
 }
 
-fn testevent(trigger: On<MoveClick>, mut navigators: Query<&mut NavigationDestination>) {
-    let event = trigger.event();
-
-    for mut nav in navigators.iter_mut() {
-        nav.0 = Some(event.pos);
+fn testevent(
+    trigger: On<MoveClick>,
+    controller: Res<RtsController>,
+    mut navigators: Query<&mut NavigationDestination>,
+) {
+    let Some(selected) = controller.selected_entity else {
+        return;
+    };
+    if let Ok(mut nav) = navigators.get_mut(selected) {
+        nav.0 = Some(trigger.event().pos);
     }
 }
 
