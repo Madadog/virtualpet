@@ -1,12 +1,12 @@
 use crate::rts::recolor_on;
 use animation::{AnimationIndex, SpriteAnimation, SpriteAnimator, tick_animations};
-use bevy::{
-    math::NormedVectorSpace, prelude::*, sprite::Anchor, text::FontSmoothing,
-    window::WindowResolution,
-};
+use bevy::prelude::*;
+use bevy::sprite::Anchor;
+use bevy::window::WindowResolution;
 use rts::NavigationDestination;
 
 use crate::rts::RtsPlugin;
+use crate::virtualpet::VirtualPet;
 
 mod animation;
 mod rts;
@@ -33,11 +33,12 @@ fn main() {
         ))
         .insert_resource(ClearColor(Color::srgb(0.9, 0.9, 0.9)))
         .add_systems(Startup, setup)
+        .add_systems(Update, update_pet_visuals)
+        .add_systems(Update, (camera_control, handle_click))
         .add_systems(
             FixedUpdate,
             (sprite_movement, animate_walk, tick_animations).chain(),
         )
-        .add_systems(Update, (camera_control, handle_click))
         .add_observer(testevent)
         .run();
 }
@@ -92,10 +93,10 @@ fn setup(mut commands: Commands, asset_server: Res<AssetServer>) {
         Sprite::from_image(asset_server.load("bg/room1.png")),
         Transform::from_xyz(0., 0., 0.),
     ));
+
     commands
         .spawn((
             Sprite {
-                // anchor: Anchor(Vec2::new(0.0, -0.5)),
                 color: Color::srgb(0.0, 0.0, 1.0),
                 ..default()
             },
@@ -117,12 +118,22 @@ fn setup(mut commands: Commands, asset_server: Res<AssetServer>) {
                         asset_server.load("obj/girl_walk2.png"),
                     ],
                 ),
-            ]), // Move,
+            ]),
+            VirtualPet {
+                name: String::from("Virtual Pet"),
+                age: 0.0,
+                max_age: 3600.0,
+                health: 5.0,
+                happiness: 5.0,
+                hunger: 5.0,
+                sleep: 5.0,
+            },
         ))
         .observe(recolor_on::<Pointer<Over>>(Color::srgb(1.0, 0.0, 0.0)))
         .observe(recolor_on::<Pointer<Out>>(Color::srgb(0.0, 1.0, 0.0)))
         .observe(recolor_on::<Pointer<Press>>(Color::srgb(1.0, 1.0, 0.0)))
         .observe(recolor_on::<Pointer<Release>>(Color::srgb(0.0, 1.0, 1.0)));
+
     commands.spawn((
         Sprite {
             image: asset_server.load("obj/plate.png"),
@@ -138,6 +149,7 @@ fn setup(mut commands: Commands, asset_server: Res<AssetServer>) {
             ..default()
         },)],
     ));
+
     commands.spawn(textbox(&asset_server));
     commands.spawn((
         Sprite {
@@ -168,7 +180,6 @@ fn sprite_movement(
 }
 
 fn animate_walk(
-    time: Res<Time>,
     mut sprite_position: Query<(&Transform, &NavigationDestination, &mut SpriteAnimator)>,
 ) {
     for (transform, target, mut animator) in &mut sprite_position {
@@ -217,12 +228,6 @@ fn camera_control(
 }
 
 fn textbox(asset_server: &AssetServer) -> impl Bundle + use<> {
-    let slicer = TextureSlicer {
-        border: BorderRect::all(20.0),
-        center_scale_mode: SliceScaleMode::Tile { stretch_value: 1.5 },
-        sides_scale_mode: SliceScaleMode::Tile { stretch_value: 1.5 },
-        max_corner_scale: 2.0,
-    };
     (
         Node {
             width: Val::Percent(100.0),
@@ -242,14 +247,11 @@ fn textbox(asset_server: &AssetServer) -> impl Bundle + use<> {
                 border: UiRect::all(Val::Px(4.0)),
                 margin: UiRect::all(Val::Px(50.0)),
                 padding: UiRect::all(Val::Px(50.0)),
-                // horizontally center child text
                 justify_content: JustifyContent::Start,
-                // vertically center child text
                 align_items: AlignItems::Start,
                 ..default()
             },
             BorderColor::all(Color::srgb(0.6, 0.7, 0.8)),
-            // BorderRadius::MAX,
             BackgroundColor(Color::WHITE.darker(0.1)),
             children![(
                 Text::new("Welcome to VirtualPet!\nゲームが下手ですね。\nありがとうございました"),
@@ -291,22 +293,27 @@ struct MoveClick {
     pos: Vec2,
 }
 
-fn testevent(
-    trigger: Trigger<MoveClick>,
-    mut navigators: Query<&mut NavigationDestination>,
-    mut carriable: Query<(&Carriable, &Hitbox)>,
-    mut commands: Commands,
-) {
-    // You can access the trigger data via the `Observer`
+fn testevent(trigger: On<MoveClick>, mut navigators: Query<&mut NavigationDestination>) {
     let event = trigger.event();
 
-    for (carriable, mut aabb) in carriable.iter_mut() {
-        // Perform actions based on the carriable and its AABB
-        debug!("Carriable: {:?}, AABB: {:?}", carriable, aabb);
+    for mut nav in navigators.iter_mut() {
+        nav.0 = Some(event.pos);
     }
+}
 
-    // Access resources
-    for mut i in navigators.iter_mut() {
-        i.0 = Some(event.pos);
+fn update_pet_visuals(time: Res<Time>, mut pet_query: Query<(&mut VirtualPet, &mut Sprite)>) {
+    for (mut pet, mut sprite) in &mut pet_query {
+        pet.update_stats(time.delta_secs());
+
+        let hunger_level = pet.hunger;
+        let mut new_color = sprite.color;
+
+        if hunger_level < 2.0 {
+            new_color = Color::srgb(1.0, 0.0, 0.0).mix(&sprite.color, 0.5);
+        } else if hunger_level < 5.0 {
+            new_color = Color::srgb(1.0, 0.8, 0.0).mix(&sprite.color, 0.3);
+        }
+
+        sprite.color = new_color;
     }
 }

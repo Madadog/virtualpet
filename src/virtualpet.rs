@@ -1,3 +1,6 @@
+use bevy::prelude::*;
+
+#[derive(Component, Clone, Debug)]
 pub struct VirtualPet {
     pub name: String,
     pub age: f32,
@@ -27,9 +30,17 @@ impl VirtualPet {
             sleep: 5.0,
         }
     }
+
     pub fn feed(&mut self, food: Food) {
         self.hunger -= food.power;
         self.health += food.health;
         // self.stomach_capacity -= food.size;
+    }
+
+    pub fn update_stats(&mut self, time: f32) {
+        self.hunger = (self.hunger + 0.001 * time).min(10.0);
+        self.sleep = (self.sleep + 0.002 * time).min(10.0);
+        self.happiness = (self.happiness - 0.0005 * time).max(0.0);
+        self.health = (self.health - 0.0003 * time).max(0.0);
     }
 }

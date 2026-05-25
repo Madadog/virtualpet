@@ -30,7 +30,7 @@ pub fn add_indicators(
         commands.entity(entity).add_child(indicator);
     }
 }
-pub fn recolor_on<E: Debug + Clone + Reflect + EntityEvent>(color: Color) -> impl Fn(Trigger<E>, Query<&mut Sprite>) {
+pub fn recolor_on<E: Debug + Clone + Reflect + EntityEvent>(color: Color) -> impl Fn(On<E>, Query<&mut Sprite>) {
     move |ev, mut sprites| {
         let Ok(mut sprite) = sprites.get_mut(ev.target()) else {
             return;
