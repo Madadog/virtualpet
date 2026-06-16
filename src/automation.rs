@@ -1,0 +1,180 @@
+//! Test automation: in-engine screenshots and scripted scenarios.
+//!
+//! Screenshots are taken with Bevy's own [`Screenshot`] API, which writes the
+//! exact framebuffer to `/tmp/vp/*.png` — no compositor, no window hunting.
+//! [`ScreenshotPlugin`] adds an always-on F12 manual capture. [`ScenarioPlugin`]
+//! runs a scripted [`Action`] list (wait / screenshot / click a door / save /
+//! load / exit) so interactions can be exercised and captured headlessly via
+//! `VP_SCENARIO=<name>`. Input is injected synthetically (events + the same
+//! effects the real input produces), so there is no dependency on OS-level
+//! input tools.
+
+use std::fs;
+
+use bevy::prelude::*;
+use bevy::render::view::window::screenshot::{Screenshot, save_to_disk};
+
+use crate::room::{CameraController, Door, Room, RoomId, Rooms};
+use crate::save::{LoadRequest, SaveRequest};
+
+const SHOT_DIR: &str = "/tmp/vp";
+
+/// Always-on convenience: press F12 to dump the current frame to `/tmp/vp/`.
+pub struct ScreenshotPlugin;
+
+impl Plugin for ScreenshotPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<ShotCount>()
+            .add_systems(Update, screenshot_on_key);
+    }
+}
+
+#[derive(Resource, Default)]
+struct ShotCount(u32);
+
+fn screenshot_on_key(
+    key: Res<ButtonInput<KeyCode>>,
+    mut commands: Commands,
+    mut count: ResMut<ShotCount>,
+) {
+    if !key.just_pressed(KeyCode::F12) {
+        return;
+    }
+    let n = count.0;
+    count.0 += 1;
+    capture(&mut commands, format!("manual_{n}"));
+}
+
+/// Present (via [`ScenarioPlugin`]) when the app is running a scenario, so
+/// `setup` can skip the welcome textbox and start a fresh deterministic world.
+#[derive(Resource)]
+pub struct AutomationActive;
+
+/// One scripted step. Most complete in a single frame; `WaitReady`, `Wait` and
+/// `Shot` span several so assets settle and captures flush before the next step.
+#[derive(Clone, Copy)]
+pub enum Action {
+    /// Block until the solver has placed the rooms.
+    WaitReady,
+    /// Block for N frames.
+    Wait(u32),
+    /// Capture a screenshot to `/tmp/vp/<name>.png`.
+    Shot(&'static str),
+    /// Focus the room reached by the first door in the given room (a door click).
+    ClickDoor(RoomId),
+    /// Save the world.
+    Save,
+    /// Reload the world from disk.
+    Load,
+    /// Quit the app (ends the scenario run).
+    Exit,
+}
+
+/// Runs a fixed [`Action`] list, then exits. Added only when `VP_SCENARIO` is set.
+pub struct ScenarioPlugin {
+    pub actions: Vec<Action>,
+}
+
+impl Plugin for ScenarioPlugin {
+    fn build(&self, app: &mut App) {
+        fs::create_dir_all(SHOT_DIR).ok();
+        app.insert_resource(AutomationActive)
+            .insert_resource(ScenarioRunner {
+                actions: self.actions.clone(),
+                index: 0,
+                wait: 0,
+            })
+            .add_systems(Update, run_scenario);
+    }
+}
+
+#[derive(Resource)]
+struct ScenarioRunner {
+    actions: Vec<Action>,
+    index: usize,
+    /// Frames spent on the current action.
+    wait: u32,
+}
+
+fn run_scenario(
+    mut commands: Commands,
+    mut runner: ResMut<ScenarioRunner>,
+    mut rooms: ResMut<Rooms>,
+    room_q: Query<&Room>,
+    doors: Query<(&Door, &RoomId)>,
+    mut cam: Query<&mut CameraController>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let Some(&action) = runner.actions.get(runner.index) else {
+        return;
+    };
+    let done = match action {
+        Action::WaitReady => rooms.laid_out,
+        Action::Wait(frames) => {
+            runner.wait += 1;
+            runner.wait >= frames
+        }
+        Action::Shot(name) => {
+            if runner.wait == 0 {
+                capture(&mut commands, name.to_string());
+            }
+            runner.wait += 1;
+            runner.wait > 4 // give the capture a few frames to flush to disk
+        }
+        Action::ClickDoor(room) => {
+            if let Some((door, _)) = doors.iter().find(|(_, id)| **id == room) {
+                focus_room(&mut rooms, &room_q, &mut cam, door.target, door.target_anchor);
+            } else {
+                warn!("scenario: no door found in room {room:?}");
+            }
+            true
+        }
+        Action::Save => {
+            commands.trigger(SaveRequest);
+            true
+        }
+        Action::Load => {
+            commands.trigger(LoadRequest);
+            true
+        }
+        Action::Exit => {
+            exit.write(AppExit::Success);
+            true
+        }
+    };
+    if done {
+        runner.index += 1;
+        runner.wait = 0;
+    }
+}
+
+/// The effect of a door click: focus `target` and aim the camera at the doorway
+/// you arrive at. Shared shape with `room::door_clicked`.
+fn focus_room(
+    rooms: &mut Rooms,
+    room_q: &Query<&Room>,
+    cam: &mut Query<&mut CameraController>,
+    target: RoomId,
+    anchor: Vec2,
+) {
+    rooms.current = target;
+    if let Some(center) = rooms
+        .by_id
+        .get(&target)
+        .and_then(|e| room_q.get(*e).ok())
+        .map(|r| r.center)
+    {
+        for mut controller in cam {
+            controller.offset = center + anchor;
+        }
+    }
+}
+
+fn capture(commands: &mut Commands, name: String) {
+    fs::create_dir_all(SHOT_DIR).ok();
+    let path = format!("{SHOT_DIR}/{name}.png");
+    commands
+        .spawn(Screenshot::primary_window())
+        .observe(save_to_disk(path.clone()));
+    info!("screenshot {path}");
+}

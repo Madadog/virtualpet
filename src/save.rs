@@ -6,6 +6,10 @@
 //! and their stats. Everything is keyed by the stable [`RoomId`], so adding a
 //! new room or moving an existing one never invalidates an old save: rooms the
 //! save doesn't mention simply keep their solver-assigned position.
+//!
+//! Saving and loading are driven by the [`SaveRequest`] / [`LoadRequest`]
+//! events, so they can be triggered by a keypress (F5/F9) or by the automation
+//! scenarios — without faking input.
 
 use std::fs;
 use std::path::Path;
@@ -19,15 +23,25 @@ use crate::{CarriableKind, spawn_character, spawn_item};
 
 const SAVE_PATH: &str = "saves/world.ron";
 
+/// Fired to write the world to disk.
+#[derive(Event)]
+pub struct SaveRequest;
+
+/// Fired to reload the world from disk mid-session.
+#[derive(Event)]
+pub struct LoadRequest;
+
 pub struct SavePlugin;
 
 impl Plugin for SavePlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, (save_on_key, reload_on_key, apply_load));
+        app.add_observer(on_save_request)
+            .add_observer(on_load_request)
+            .add_systems(Update, (save_keys, load_keys, apply_load));
     }
 }
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default, PartialEq, Debug)]
 pub struct SaveData {
     pub current: u32,
     pub rooms: Vec<RoomSave>,
@@ -35,13 +49,13 @@ pub struct SaveData {
     pub items: Vec<ItemSave>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Debug)]
 pub struct RoomSave {
     pub id: u32,
     pub center: [f32; 2],
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Debug)]
 pub struct PetSave {
     pub room: u32,
     pub pos: [f32; 2],
@@ -49,7 +63,7 @@ pub struct PetSave {
     pub pet: VirtualPet,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Debug)]
 pub struct ItemSave {
     pub room: u32,
     pub pos: [f32; 2],
@@ -76,18 +90,27 @@ pub fn read_save() -> Option<SaveData> {
     }
 }
 
-/// F5: write the current world to disk. Pets and items store room-local
-/// positions (they are children of their room), so they survive room moves.
-fn save_on_key(
-    key: Res<ButtonInput<KeyCode>>,
+fn save_keys(key: Res<ButtonInput<KeyCode>>, mut commands: Commands) {
+    if key.just_pressed(KeyCode::F5) {
+        commands.trigger(SaveRequest);
+    }
+}
+
+fn load_keys(key: Res<ButtonInput<KeyCode>>, mut commands: Commands) {
+    if key.just_pressed(KeyCode::F9) {
+        commands.trigger(LoadRequest);
+    }
+}
+
+/// Writes the current world to disk. Pets and items store room-local positions
+/// (they are children of their room), so they survive room moves.
+fn on_save_request(
+    _trigger: On<SaveRequest>,
     rooms: Res<Rooms>,
     room_q: Query<&Room>,
     pets: Query<(&RoomId, &Transform, &Sprite, &VirtualPet)>,
     items: Query<(&RoomId, &Transform, &CarriableKind)>,
 ) {
-    if !key.just_pressed(KeyCode::F5) {
-        return;
-    }
     let mut data = SaveData {
         current: rooms.current.0,
         ..default()
@@ -126,20 +149,17 @@ fn save_on_key(
     }
 }
 
-/// F9: reload from disk mid-session. Despawns the current rooms (and, via the
+/// Reloads from disk mid-session: despawns the current rooms (and, via the
 /// hierarchy, all their contents), rebuilds the static rooms, and queues the
 /// dynamic state for [`apply_load`].
-fn reload_on_key(
-    key: Res<ButtonInput<KeyCode>>,
+fn on_load_request(
+    _trigger: On<LoadRequest>,
     mut commands: Commands,
     asset_server: Res<AssetServer>,
     world: Res<WorldDefs>,
     mut rooms: ResMut<Rooms>,
     existing: Query<Entity, With<Room>>,
 ) {
-    if !key.just_pressed(KeyCode::F9) {
-        return;
-    }
     let Some(data) = read_save() else {
         return;
     };
@@ -151,7 +171,7 @@ fn reload_on_key(
     rebuilt.laid_out = true; // positions come from the save, not the solver
     *rooms = rebuilt;
     commands.insert_resource(PendingLoad(data));
-    info!("reloaded world from {SAVE_PATH}");
+    info!("reloading world from {SAVE_PATH}");
 }
 
 /// Applies a [`PendingLoad`] once its rooms exist in the world: positions each
@@ -215,4 +235,34 @@ fn apply_load(
 
     commands.remove_resource::<PendingLoad>();
     info!("world loaded");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_round_trips_through_ron() {
+        let data = SaveData {
+            current: 1,
+            rooms: vec![
+                RoomSave { id: 0, center: [10.0, -5.0] },
+                RoomSave { id: 1, center: [300.0, 0.0] },
+            ],
+            pets: vec![PetSave {
+                room: 0,
+                pos: [1.0, 2.0],
+                color: [0.1, 0.2, 0.3, 1.0],
+                pet: VirtualPet::new("Pochi".to_string()),
+            }],
+            items: vec![ItemSave {
+                room: 0,
+                pos: [0.0, -7.0],
+                kind: CarriableKind::Plate,
+            }],
+        };
+        let text = ron::ser::to_string_pretty(&data, ron::ser::PrettyConfig::default()).unwrap();
+        let back: SaveData = ron::from_str(&text).unwrap();
+        assert_eq!(data, back);
+    }
 }

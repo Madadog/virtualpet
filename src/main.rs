@@ -8,10 +8,12 @@ use crate::room::{
     CameraController, DoorLink, RoomDef, RoomId, RoomPlugin, Rooms, WorldDefs, spawn_rooms,
 };
 use crate::rts::{NavigationDestination, RtsController, RtsPlugin, Selectable};
+use crate::automation::{Action, AutomationActive, ScenarioPlugin, ScreenshotPlugin};
 use crate::save::SavePlugin;
 use crate::virtualpet::VirtualPet;
 
 mod animation;
+mod automation;
 mod layout;
 mod room;
 mod rts;
@@ -26,38 +28,75 @@ const ROOM_HOME: RoomId = RoomId(0);
 const ROOM_OUTSIDE: RoomId = RoomId(1);
 
 fn main() {
-    App::new()
-        .add_plugins((
-            DefaultPlugins
-                .set(ImagePlugin::default_nearest())
-                .set(WindowPlugin {
-                    primary_window: Some(Window {
-                        resolution: WindowResolution::new(640, 480).with_scale_factor_override(1.0),
-                        title: String::from("Welcome to Virtual Pet!"),
-                        ..default()
-                    }),
+    let mut app = App::new();
+    app.add_plugins((
+        DefaultPlugins
+            .set(ImagePlugin::default_nearest())
+            .set(WindowPlugin {
+                primary_window: Some(Window {
+                    resolution: WindowResolution::new(640, 480).with_scale_factor_override(1.0),
+                    title: String::from("Welcome to Virtual Pet!"),
                     ..default()
                 }),
-            MeshPickingPlugin,
-            RtsPlugin,
-            RoomPlugin,
-            SavePlugin,
-        ))
-        .insert_resource(ClearColor(Color::srgb(0.9, 0.9, 0.9)))
-        .insert_resource(Cursor {
-            carrying: None,
-            max_weight: 5,
-        })
-        .add_systems(Startup, setup)
-        .add_systems(Update, update_pet_visuals)
-        .add_systems(Update, (handle_click, carry_follow_cursor))
-        .add_systems(
-            FixedUpdate,
-            (sprite_movement, animate_walk, tick_animations).chain(),
-        )
-        .add_observer(testevent)
-        .add_observer(carry_on_press)
-        .run();
+                ..default()
+            }),
+        MeshPickingPlugin,
+        RtsPlugin,
+        RoomPlugin,
+        SavePlugin,
+        ScreenshotPlugin,
+    ))
+    .insert_resource(ClearColor(Color::srgb(0.9, 0.9, 0.9)))
+    .insert_resource(Cursor {
+        carrying: None,
+        max_weight: 5,
+    })
+    .add_systems(Startup, setup)
+    .add_systems(Update, update_pet_visuals)
+    .add_systems(Update, (handle_click, carry_follow_cursor))
+    .add_systems(
+        FixedUpdate,
+        (sprite_movement, animate_walk, tick_animations).chain(),
+    )
+    .add_observer(testevent)
+    .add_observer(carry_on_press);
+
+    // `VP_SCENARIO=<name>` runs a scripted scenario (screenshots to /tmp/vp) then exits.
+    if let Ok(name) = std::env::var("VP_SCENARIO") {
+        app.add_plugins(ScenarioPlugin {
+            actions: scenario(&name),
+        });
+    }
+
+    app.run();
+}
+
+/// Scripted scenarios for visual verification, e.g. `VP_SCENARIO=rooms`.
+fn scenario(name: &str) -> Vec<Action> {
+    match name {
+        "rooms" => vec![
+            Action::WaitReady,
+            Action::Wait(40),
+            Action::Shot("01_home"),
+            Action::ClickDoor(ROOM_HOME),
+            Action::Wait(40),
+            Action::Shot("02_outside"),
+            Action::Save,
+            Action::Wait(10),
+            Action::Load,
+            Action::Wait(60),
+            Action::Shot("03_loaded"),
+            Action::Wait(15),
+            Action::Exit,
+        ],
+        _ => vec![
+            Action::WaitReady,
+            Action::Wait(20),
+            Action::Shot("scene"),
+            Action::Wait(10),
+            Action::Exit,
+        ],
+    }
 }
 
 #[derive(Clone, Debug, Resource)]
@@ -77,7 +116,7 @@ pub struct Carriable {
 }
 
 /// Identifies what a carriable is, so it can be respawned from a save.
-#[derive(Clone, Copy, Debug, Component, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Component, Serialize, Deserialize)]
 pub enum CarriableKind {
     Plate,
 }
@@ -158,7 +197,13 @@ fn populate_outside(commands: &mut Commands, asset_server: &AssetServer, room: E
     );
 }
 
-fn setup(mut commands: Commands, asset_server: Res<AssetServer>) {
+fn setup(
+    mut commands: Commands,
+    asset_server: Res<AssetServer>,
+    automation: Option<Res<AutomationActive>>,
+) {
+    let auto = automation.is_some();
+
     commands.spawn((
         Camera2d,
         CameraController {
@@ -172,8 +217,15 @@ fn setup(mut commands: Commands, asset_server: Res<AssetServer>) {
     let mut rooms = spawn_rooms(&mut commands, &asset_server, &defs, &links);
 
     // A readable save takes over the world; otherwise start a fresh game by
-    // populating each room with its authored entities.
-    let loaded = save::save_exists().then(save::read_save).flatten();
+    // populating each room with its authored entities. Scenario runs always
+    // start fresh (ignoring any save on disk) so they are deterministic.
+    let loaded = if auto {
+        None
+    } else if save::save_exists() {
+        save::read_save()
+    } else {
+        None
+    };
     if let Some(data) = loaded {
         rooms.current = RoomId(data.current);
         rooms.laid_out = true; // positions come from the save, not the solver
@@ -189,7 +241,10 @@ fn setup(mut commands: Commands, asset_server: Res<AssetServer>) {
     commands.insert_resource(rooms);
     commands.insert_resource(WorldDefs { defs, links });
 
-    commands.spawn(textbox(&asset_server));
+    // The welcome textbox covers the play area; hide it during scenario captures.
+    if !auto {
+        commands.spawn(textbox(&asset_server));
+    }
 }
 
 /// Spawns a selectable character as a child of `room`, positioned in room-local

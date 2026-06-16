@@ -348,3 +348,92 @@ fn door_clicked(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spawn_test_room(app: &mut App, id: u32, center: Vec2, half: Vec2) -> Entity {
+        app.world_mut()
+            .spawn((
+                Room {
+                    id: RoomId(id),
+                    center,
+                    half_size: half,
+                    collision: Handle::default(),
+                },
+                Transform::from_translation(center.extend(0.0)),
+            ))
+            .id()
+    }
+
+    #[test]
+    fn camera_offset_clamps_to_room_bounds() {
+        let mut app = App::new();
+        app.init_resource::<Time>();
+        app.init_resource::<ButtonInput<KeyCode>>();
+
+        let room = spawn_test_room(&mut app, 0, Vec2::ZERO, Vec2::new(100.0, 80.0));
+        let mut rooms = Rooms::default();
+        rooms.by_id.insert(RoomId(0), room);
+        rooms.current = RoomId(0);
+        app.insert_resource(rooms);
+
+        // Camera target starts far outside the room.
+        let cam = app
+            .world_mut()
+            .spawn((
+                Transform::default(),
+                CameraController {
+                    offset: Vec2::new(500.0, 500.0),
+                    scale: 1.0,
+                },
+            ))
+            .id();
+        app.add_systems(Update, camera_control);
+        app.update();
+
+        let controller = app.world().get::<CameraController>(cam).unwrap();
+        assert!(
+            controller.offset.x <= 100.001 && controller.offset.y <= 80.001,
+            "offset not clamped into room rect: {:?}",
+            controller.offset
+        );
+    }
+
+    #[test]
+    fn run_layout_places_rooms_without_overlap() {
+        let mut app = App::new();
+
+        let a = spawn_test_room(&mut app, 0, Vec2::ZERO, Vec2::new(100.0, 80.0));
+        let b = spawn_test_room(&mut app, 1, Vec2::new(20.0, 0.0), Vec2::new(100.0, 80.0));
+        let mut rooms = Rooms::default();
+        rooms.by_id.insert(RoomId(0), a);
+        rooms.by_id.insert(RoomId(1), b);
+        app.insert_resource(rooms);
+        app.insert_resource(WorldDefs {
+            defs: vec![],
+            links: vec![DoorLink {
+                a: RoomId(0),
+                a_anchor: Vec2::new(90.0, 0.0),
+                b: RoomId(1),
+                b_anchor: Vec2::new(-90.0, 0.0),
+            }],
+        });
+
+        app.add_systems(Update, run_layout);
+        app.update();
+
+        assert!(app.world().resource::<Rooms>().laid_out, "layout did not run");
+        let ca = app.world().get::<Room>(a).unwrap().center;
+        let cb = app.world().get::<Room>(b).unwrap().center;
+        let d = (ca - cb).abs();
+        // The two 200x160 rooms started overlapping (centres 20px apart); after
+        // layout their rectangles must no longer intersect. Two AABBs don't
+        // overlap as soon as they're apart on *either* axis (the solver may
+        // settle diagonally), and the door-link spring can eat into the soft
+        // margin, so assert separation by the bare half-extents on some axis.
+        let separated = d.x + 0.5 >= 200.0 || d.y + 0.5 >= 160.0;
+        assert!(separated, "rooms still overlap after layout: {d:?}");
+    }
+}

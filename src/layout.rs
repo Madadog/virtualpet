@@ -86,3 +86,61 @@ fn overlap_push(a: &LayoutNode, b: &LayoutNode, margin: f32) -> Option<Vec2> {
         Some(Vec2::new(0.0, overlap.y * dir))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(id: u32, x: f32, y: f32) -> LayoutNode {
+        LayoutNode {
+            id: RoomId(id),
+            half_size: Vec2::splat(50.0), // 100x100 rooms
+            center: Vec2::new(x, y),
+        }
+    }
+
+    #[test]
+    fn separates_overlapping_rooms() {
+        let mut nodes = vec![node(0, 0.0, 0.0), node(1, 10.0, 0.0)];
+        solve(&mut nodes, &[], 8.0, 600);
+        // Two 100x100 rooms grown by an 8px margin must end up apart on some axis.
+        let d = (nodes[0].center - nodes[1].center).abs();
+        assert!(d.x + 1.0 >= 108.0 || d.y + 1.0 >= 108.0, "still overlapping: {d:?}");
+    }
+
+    #[test]
+    fn pulls_linked_doors_close() {
+        let mut nodes = vec![node(0, 0.0, 0.0), node(1, 400.0, 0.0)];
+        let links = [LayoutLink {
+            a: RoomId(0),
+            a_anchor: Vec2::new(50.0, 0.0),
+            b: RoomId(1),
+            b_anchor: Vec2::new(-50.0, 0.0),
+        }];
+        solve(&mut nodes, &links, 8.0, 600);
+        let aw = nodes[0].center + Vec2::new(50.0, 0.0);
+        let bw = nodes[1].center + Vec2::new(-50.0, 0.0);
+        // The linked doors should be pulled together (was 400 apart), not overlap.
+        assert!((aw - bw).length() < 60.0, "doors not close: {}", (aw - bw).length());
+        let d = (nodes[0].center - nodes[1].center).abs();
+        assert!(d.x + 1.0 >= 108.0, "rooms overlap: {d:?}");
+    }
+
+    #[test]
+    fn is_deterministic() {
+        let make = || vec![node(0, 0.0, 0.0), node(1, 30.0, 10.0), node(2, -20.0, 40.0)];
+        let links = [LayoutLink {
+            a: RoomId(0),
+            a_anchor: Vec2::ZERO,
+            b: RoomId(1),
+            b_anchor: Vec2::ZERO,
+        }];
+        let mut a = make();
+        let mut b = make();
+        solve(&mut a, &links, 8.0, 300);
+        solve(&mut b, &links, 8.0, 300);
+        for (x, y) in a.iter().zip(b.iter()) {
+            assert_eq!(x.center, y.center);
+        }
+    }
+}
