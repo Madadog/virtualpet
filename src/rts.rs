@@ -11,11 +11,6 @@ impl Plugin for RtsPlugin {
     }
 }
 
-pub struct Rooms {
-    pub rooms: Vec<(RoomId, Vec<Entity>)>,
-}
-pub struct RoomId(u32);
-
 /// Tracks the player's current RTS selection.
 #[derive(Resource, Default, Debug)]
 pub struct RtsController {

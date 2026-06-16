@@ -1,18 +1,29 @@
-use crate::rts::recolor_on;
 use animation::{AnimationIndex, SpriteAnimation, SpriteAnimator, tick_animations};
 use bevy::prelude::*;
 use bevy::sprite::Anchor;
 use bevy::window::WindowResolution;
-use rts::{NavigationDestination, RtsController, Selectable};
+use serde::{Deserialize, Serialize};
 
-use crate::rts::RtsPlugin;
+use crate::room::{
+    CameraController, DoorLink, RoomDef, RoomId, RoomPlugin, Rooms, WorldDefs, spawn_rooms,
+};
+use crate::rts::{NavigationDestination, RtsController, RtsPlugin, Selectable};
+use crate::save::SavePlugin;
 use crate::virtualpet::VirtualPet;
 
 mod animation;
+mod layout;
+mod room;
 mod rts;
+mod save;
 mod stage;
 mod talksim;
 mod virtualpet;
+
+/// Stable room ids. Authored as constants so the numbers never shift — adding a
+/// room here can't change an existing one, which keeps saved worlds valid.
+const ROOM_HOME: RoomId = RoomId(0);
+const ROOM_OUTSIDE: RoomId = RoomId(1);
 
 fn main() {
     App::new()
@@ -21,8 +32,7 @@ fn main() {
                 .set(ImagePlugin::default_nearest())
                 .set(WindowPlugin {
                     primary_window: Some(Window {
-                        resolution: WindowResolution::new(640, 480)
-                            .with_scale_factor_override(1.0),
+                        resolution: WindowResolution::new(640, 480).with_scale_factor_override(1.0),
                         title: String::from("Welcome to Virtual Pet!"),
                         ..default()
                     }),
@@ -30,16 +40,23 @@ fn main() {
                 }),
             MeshPickingPlugin,
             RtsPlugin,
+            RoomPlugin,
+            SavePlugin,
         ))
         .insert_resource(ClearColor(Color::srgb(0.9, 0.9, 0.9)))
+        .insert_resource(Cursor {
+            carrying: None,
+            max_weight: 5,
+        })
         .add_systems(Startup, setup)
         .add_systems(Update, update_pet_visuals)
-        .add_systems(Update, (camera_control, handle_click))
+        .add_systems(Update, (handle_click, carry_follow_cursor))
         .add_systems(
             FixedUpdate,
             (sprite_movement, animate_walk, tick_animations).chain(),
         )
         .add_observer(testevent)
+        .add_observer(carry_on_press)
         .run();
 }
 
@@ -49,18 +66,20 @@ pub struct Cursor {
     pub max_weight: usize,
 }
 
+/// Marker for the entity currently held by the cursor. Stores the entity's
+/// original `z` so it can be restored to its layer when dropped.
 #[derive(Clone, Debug, Component)]
-pub struct CarriedByCursor;
+pub struct CarriedByCursor(pub f32);
 
 #[derive(Clone, Debug, Component)]
 pub struct Carriable {
     pub weight: usize,
 }
 
-#[derive(Clone, Debug, Component)]
-struct CameraController {
-    pub scale: f32,
-    pub offset: Vec2,
+/// Identifies what a carriable is, so it can be respawned from a save.
+#[derive(Clone, Copy, Debug, Component, Serialize, Deserialize)]
+pub enum CarriableKind {
+    Plate,
 }
 
 #[derive(Clone, Debug, Component)]
@@ -75,122 +94,247 @@ impl Hitbox {
     }
 }
 
+/// Authored rooms: art, collision, and the entities each contains.
+fn world_rooms() -> Vec<RoomDef> {
+    vec![
+        RoomDef {
+            id: ROOM_HOME,
+            background: "bg/room1.png",
+            collision: "bg/room1_collision.png",
+            populate: Some(populate_home),
+        },
+        RoomDef {
+            id: ROOM_OUTSIDE,
+            background: "bg/outside.png",
+            collision: "bg/outside_collision.png",
+            populate: Some(populate_outside),
+        },
+    ]
+}
+
+/// Authored door links. Anchors are room-local; the solver pulls linked doors
+/// together, so the home's right-wall door ends up next to the outside's
+/// left-wall door.
+fn world_links() -> Vec<DoorLink> {
+    vec![DoorLink {
+        a: ROOM_HOME,
+        a_anchor: Vec2::new(110.0, -20.0),
+        b: ROOM_OUTSIDE,
+        b_anchor: Vec2::new(-90.0, -20.0),
+    }]
+}
+
+fn populate_home(commands: &mut Commands, asset_server: &AssetServer, room: Entity, id: RoomId) {
+    spawn_character(
+        commands,
+        room,
+        asset_server,
+        id,
+        VirtualPet::new("Pochi".to_string()),
+        Vec2::new(-30.0, -55.0),
+        Color::srgb(0.6, 0.8, 1.0),
+    );
+    spawn_character(
+        commands,
+        room,
+        asset_server,
+        id,
+        VirtualPet::new("Tama".to_string()),
+        Vec2::new(40.0, -50.0),
+        Color::srgb(1.0, 0.8, 0.6),
+    );
+    spawn_item(commands, room, asset_server, id, CarriableKind::Plate, Vec2::new(0.0, -70.0));
+}
+
+fn populate_outside(commands: &mut Commands, asset_server: &AssetServer, room: Entity, id: RoomId) {
+    spawn_character(
+        commands,
+        room,
+        asset_server,
+        id,
+        VirtualPet::new("Mochi".to_string()),
+        Vec2::new(0.0, -40.0),
+        Color::srgb(0.8, 1.0, 0.7),
+    );
+}
+
 fn setup(mut commands: Commands, asset_server: Res<AssetServer>) {
     commands.spawn((
         Camera2d,
         CameraController {
-            scale: 0.25,
-            offset: Vec2::new(0.0, 0.0),
+            offset: Vec2::ZERO,
+            scale: 0.5,
         },
     ));
 
-    commands.spawn((
-        Sprite::from_image(asset_server.load("bg/room1.png")),
-        Transform::from_xyz(0., 0., 0.),
-    ));
+    let defs = world_rooms();
+    let links = world_links();
+    let mut rooms = spawn_rooms(&mut commands, &asset_server, &defs, &links);
 
-    spawn_character(
-        &mut commands,
-        &asset_server,
-        "Pochi",
-        Vec2::new(-30.0, -30.0),
-        Color::srgb(0.6, 0.8, 1.0),
-    );
-    spawn_character(
-        &mut commands,
-        &asset_server,
-        "Tama",
-        Vec2::new(40.0, -50.0),
-        Color::srgb(1.0, 0.8, 0.6),
-    );
+    // A readable save takes over the world; otherwise start a fresh game by
+    // populating each room with its authored entities.
+    let loaded = save::save_exists().then(save::read_save).flatten();
+    if let Some(data) = loaded {
+        rooms.current = RoomId(data.current);
+        rooms.laid_out = true; // positions come from the save, not the solver
+        commands.insert_resource(save::PendingLoad(data));
+    } else {
+        for def in &defs {
+            if let (Some(populate), Some(&room)) = (def.populate, rooms.by_id.get(&def.id)) {
+                populate(&mut commands, &asset_server, room, def.id);
+            }
+        }
+    }
 
-    commands.spawn((
-        Sprite {
-            image: asset_server.load("obj/plate.png"),
-            ..default()
-        },
-        Transform::from_xyz(0., -70., 0.5),
-        Carriable { weight: 1 },
-        Hitbox {
-            size: Vec2::new(10., 10.),
-        },
-        children![(Sprite {
-            image: asset_server.load("obj/food_pellets.png"),
-            ..default()
-        },)],
-    ));
+    commands.insert_resource(rooms);
+    commands.insert_resource(WorldDefs { defs, links });
 
     commands.spawn(textbox(&asset_server));
+}
+
+/// Spawns a selectable character as a child of `room`, positioned in room-local
+/// space, with idle/walking animations. Used both for a new game and to restore
+/// a saved pet (hence the [`VirtualPet`] and `tint` are passed in).
+pub(crate) fn spawn_character(
+    commands: &mut Commands,
+    room: Entity,
+    asset_server: &AssetServer,
+    room_id: RoomId,
+    pet: VirtualPet,
+    local_pos: Vec2,
+    tint: Color,
+) {
     commands.spawn((
         Sprite {
-            color: Color::WHITE,
-            custom_size: Some(Vec2::new(1., 1.)),
+            color: tint,
             ..default()
         },
-        Transform::from_xyz(0., 0., 0.),
+        Anchor(Vec2::new(0.0, -0.5)),
+        Transform::from_xyz(local_pos.x, local_pos.y, 1.0),
+        NavigationDestination(None),
+        Selectable,
+        // Sprites are not pickable unless they carry `Pickable`; without this the
+        // click/hover observers never fire.
+        Pickable::default(),
+        SpriteAnimator::new(vec![
+            SpriteAnimation::new(
+                0.5,
+                vec![
+                    asset_server.load("obj/girl_idle1.png"),
+                    asset_server.load("obj/girl_idle2.png"),
+                ],
+            ),
+            SpriteAnimation::new(
+                0.3,
+                vec![
+                    asset_server.load("obj/girl_walk1.png"),
+                    asset_server.load("obj/girl_walk2.png"),
+                ],
+            ),
+        ]),
+        pet,
+        room_id,
+        ChildOf(room),
     ));
 }
 
-/// Spawns a selectable character at `position`, tinted with `tint`, with idle
-/// and walking animations and the hover/press recolor feedback.
-fn spawn_character(
+/// Spawns a carriable item as a child of `room` at a room-local position.
+pub(crate) fn spawn_item(
     commands: &mut Commands,
+    room: Entity,
     asset_server: &AssetServer,
-    name: &str,
-    position: Vec2,
-    tint: Color,
+    room_id: RoomId,
+    kind: CarriableKind,
+    local_pos: Vec2,
 ) {
-    commands
-        .spawn((
-            Sprite {
-                color: tint,
-                ..default()
-            },
-            Anchor(Vec2::new(0.0, -0.5)),
-            Transform::from_xyz(position.x, position.y, 1.0),
-            NavigationDestination(None),
-            Selectable,
-            // Sprites are not pickable unless they carry `Pickable`; without
-            // this the click/hover observers never fire.
-            Pickable::default(),
-            SpriteAnimator::new(vec![
-                SpriteAnimation::new(
-                    0.5,
-                    vec![
-                        asset_server.load("obj/girl_idle1.png"),
-                        asset_server.load("obj/girl_idle2.png"),
-                    ],
-                ),
-                SpriteAnimation::new(
-                    0.3,
-                    vec![
-                        asset_server.load("obj/girl_walk1.png"),
-                        asset_server.load("obj/girl_walk2.png"),
-                    ],
-                ),
-            ]),
-            VirtualPet::new(name.to_string()),
-        ))
-        .observe(recolor_on::<Pointer<Over>>(Color::srgb(1.0, 0.0, 0.0)))
-        .observe(recolor_on::<Pointer<Out>>(Color::srgb(0.0, 1.0, 0.0)))
-        .observe(recolor_on::<Pointer<Press>>(Color::srgb(1.0, 1.0, 0.0)))
-        .observe(recolor_on::<Pointer<Release>>(Color::srgb(0.0, 1.0, 1.0)));
+    match kind {
+        CarriableKind::Plate => {
+            commands.spawn((
+                Sprite {
+                    image: asset_server.load("obj/plate.png"),
+                    ..default()
+                },
+                Transform::from_xyz(local_pos.x, local_pos.y, 0.5),
+                Carriable { weight: 1 },
+                // Carriables must be `Pickable` to receive the click that lifts them.
+                Pickable::default(),
+                Hitbox::new(10.0, 10.0),
+                CarriableKind::Plate,
+                room_id,
+                ChildOf(room),
+                children![(
+                    Sprite {
+                        image: asset_server.load("obj/food_pellets.png"),
+                        ..default()
+                    },
+                    Transform::from_xyz(0.0, 0.0, 0.5),
+                )],
+            ));
+        }
+    }
+}
+
+/// Returns whether `pos` (room-local) lies on a walkable (opaque) pixel of the
+/// collision map. The map is centered on the room origin like the background;
+/// local `+y` is up while image `+y` is down. Points outside the map are not
+/// walkable.
+fn is_walkable(pos: Vec2, collision: &Image) -> bool {
+    let w = collision.width() as f32;
+    let h = collision.height() as f32;
+    let px = pos.x + w / 2.0;
+    let py = h / 2.0 - pos.y;
+    if px < 0.0 || py < 0.0 || px >= w || py >= h {
+        return false;
+    }
+    match collision.get_color_at(px as u32, py as u32) {
+        Ok(color) => color.alpha() > 0.1,
+        Err(_) => false,
+    }
 }
 
 fn sprite_movement(
     time: Res<Time>,
-    mut sprite_position: Query<(&mut Transform, &mut NavigationDestination)>,
+    rooms: Res<Rooms>,
+    room_q: Query<&room::Room>,
+    images: Res<Assets<Image>>,
+    mut movers: Query<(&mut Transform, &mut NavigationDestination, &RoomId)>,
 ) {
-    for (mut transform, mut target) in &mut sprite_position {
-        if let Some(dest) = target.0 {
-            let current = transform.translation.truncate();
-            if transform.translation.truncate().distance_squared(dest) < 1.0 {
-                target.0 = None;
-            } else {
-                let dir = current.move_towards(dest, 75. * time.delta_secs());
-                transform.translation.x = dir.x;
-                transform.translation.y = dir.y;
+    for (mut transform, mut target, room_id) in &mut movers {
+        let Some(dest) = target.0 else {
+            continue;
+        };
+        let current = transform.translation.truncate();
+        if current.distance_squared(dest) < 1.0 {
+            target.0 = None;
+            continue;
+        }
+        let next = current.move_towards(dest, 75. * time.delta_secs());
+        // Movement happens in the room's local space; the room's collision map is
+        // centered on that origin too. Stay on walkable pixels: try the full
+        // step, then slide along a single axis, and stop only if both are
+        // blocked. While the map is still loading, movement is free.
+        let map = rooms
+            .by_id
+            .get(room_id)
+            .and_then(|e| room_q.get(*e).ok())
+            .and_then(|r| images.get(&r.collision));
+        let resolved = match map {
+            None => Some(next),
+            Some(map) if is_walkable(next, map) => Some(next),
+            Some(map) if is_walkable(Vec2::new(next.x, current.y), map) => {
+                Some(Vec2::new(next.x, current.y))
             }
+            Some(map) if is_walkable(Vec2::new(current.x, next.y), map) => {
+                Some(Vec2::new(current.x, next.y))
+            }
+            Some(_) => None,
+        };
+        match resolved {
+            Some(pos) => {
+                transform.translation.x = pos.x;
+                transform.translation.y = pos.y;
+            }
+            None => target.0 = None,
         }
     }
 }
@@ -206,40 +350,6 @@ fn animate_walk(
         } else {
             animator.set_animation_index(AnimationIndex::Idle);
         }
-    }
-}
-
-fn camera_control(
-    time: Res<Time>,
-    mut sprite_position: Query<(&mut Transform, &mut CameraController)>,
-    key: Res<ButtonInput<KeyCode>>,
-) {
-    for (mut transform, mut controller) in &mut sprite_position {
-        if key.pressed(KeyCode::Equal) {
-            controller.scale /= 1.0 + 1.0 * time.delta_secs();
-        }
-        if key.pressed(KeyCode::Minus) {
-            controller.scale *= 1.0 + 1.0 * time.delta_secs();
-        }
-        if key.just_pressed(KeyCode::Digit0) {
-            controller.scale = 1.0;
-        }
-        let speed = 250.0 * controller.scale;
-        if key.pressed(KeyCode::ArrowUp) {
-            controller.offset.y += speed * time.delta_secs();
-        }
-        if key.pressed(KeyCode::ArrowDown) {
-            controller.offset.y -= speed * time.delta_secs();
-        }
-        if key.pressed(KeyCode::ArrowRight) {
-            controller.offset.x += speed * time.delta_secs();
-        }
-        if key.pressed(KeyCode::ArrowLeft) {
-            controller.offset.x -= speed * time.delta_secs();
-        }
-        transform.translation.x = controller.offset.x;
-        transform.translation.y = controller.offset.y;
-        transform.scale = Vec3::new(controller.scale, controller.scale, 1.);
     }
 }
 
@@ -285,25 +395,134 @@ fn textbox(asset_server: &AssetServer) -> impl Bundle + use<> {
     )
 }
 
+/// Height at which a carried item is rendered so it stays above everything else
+/// — which also makes it the topmost pick, so the drop click lands on it.
+const CARRIED_Z: f32 = 10.0;
+
+/// Converts the current cursor position into a world-space point via the camera.
+fn cursor_world_position(
+    window: &Window,
+    camera: &Camera,
+    camera_transform: &GlobalTransform,
+) -> Option<Vec2> {
+    window
+        .cursor_position()
+        .and_then(|cursor| camera.viewport_to_world(camera_transform, cursor).ok())
+        .map(|ray| ray.origin.truncate())
+}
+
 fn handle_click(
     mouse_button_input: Res<ButtonInput<MouseButton>>,
     camera: Single<(&Camera, &GlobalTransform)>,
     windows: Query<&Window>,
     mut commands: Commands,
 ) {
-    let Ok(windows) = windows.single() else {
+    if !mouse_button_input.just_pressed(MouseButton::Right) {
+        return;
+    }
+    let Ok(window) = windows.single() else {
         return;
     };
-
     let (camera, camera_transform) = *camera;
-    if let Some(pos) = windows
-        .cursor_position()
-        .and_then(|cursor| camera.viewport_to_world(camera_transform, cursor).ok())
-        .map(|ray| ray.origin.truncate())
-    {
-        if mouse_button_input.just_pressed(MouseButton::Right) {
-            commands.trigger(MoveClick { pos });
+    if let Some(pos) = cursor_world_position(window, camera, camera_transform) {
+        commands.trigger(MoveClick { pos });
+    }
+}
+
+/// Left-click a [`Carriable`] to lift it; left-click again to drop it. While
+/// held, the item follows the cursor (see [`carry_follow_cursor`]) and renders
+/// on top, so the drop click always lands on the held item rather than on
+/// whatever is beneath it.
+fn carry_on_press(
+    press: On<Pointer<Press>>,
+    mut commands: Commands,
+    mut cursor: ResMut<Cursor>,
+    rooms: Res<Rooms>,
+    room_q: Query<&room::Room>,
+    images: Res<Assets<Image>>,
+    carriables: Query<&Carriable>,
+    room_ids: Query<&RoomId>,
+    carried: Query<&CarriedByCursor>,
+    mut transforms: Query<&mut Transform>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    let target = press.event_target();
+
+    // A single click fires a press for every entity under the pointer (the
+    // sprite *and* the window), so — like `select_on_press` — only act when the
+    // press targets something we care about, never on every press.
+
+    // Clicking the held item drops it — but only onto walkable ground.
+    if cursor.carrying == Some(target) {
+        let pos = transforms.get(target).map(|t| t.translation.truncate());
+        let map = room_ids
+            .get(target)
+            .ok()
+            .and_then(|id| rooms.by_id.get(id))
+            .and_then(|e| room_q.get(*e).ok())
+            .and_then(|r| images.get(&r.collision));
+        let droppable = match (pos, map) {
+            (Ok(p), Some(map)) => is_walkable(p, map),
+            // No position or the map hasn't loaded: allow the drop.
+            _ => true,
+        };
+        if !droppable {
+            return; // over a wall — keep holding it
         }
+        let ground_z = carried.get(target).map_or(0.5, |c| c.0);
+        cursor.carrying = None;
+        commands.entity(target).remove::<CarriedByCursor>();
+        if let Ok(mut transform) = transforms.get_mut(target) {
+            transform.translation.z = ground_z;
+        }
+        return;
+    }
+
+    // Empty-handed and clicked a liftable carriable: pick it up.
+    if cursor.carrying.is_none() {
+        if let Ok(carriable) = carriables.get(target) {
+            if carriable.weight <= cursor.max_weight {
+                let original_z = transforms.get(target).map_or(0.5, |t| t.translation.z);
+                cursor.carrying = Some(target);
+                commands.entity(target).insert(CarriedByCursor(original_z));
+            }
+        }
+    }
+}
+
+/// Keeps the carried item glued to the cursor, in its room's local space.
+fn carry_follow_cursor(
+    cursor: Res<Cursor>,
+    windows: Query<&Window>,
+    camera: Single<(&Camera, &GlobalTransform)>,
+    rooms: Res<Rooms>,
+    room_q: Query<&room::Room>,
+    room_ids: Query<&RoomId>,
+    mut transforms: Query<&mut Transform>,
+) {
+    let Some(entity) = cursor.carrying else {
+        return;
+    };
+    let Ok(window) = windows.single() else {
+        return;
+    };
+    let (camera, camera_transform) = *camera;
+    let Some(world) = cursor_world_position(window, camera, camera_transform) else {
+        return;
+    };
+    let center = room_ids
+        .get(entity)
+        .ok()
+        .and_then(|id| rooms.by_id.get(id))
+        .and_then(|e| room_q.get(*e).ok())
+        .map_or(Vec2::ZERO, |r| r.center);
+    if let Ok(mut transform) = transforms.get_mut(entity) {
+        let local = world - center;
+        transform.translation.x = local.x;
+        transform.translation.y = local.y;
+        transform.translation.z = CARRIED_Z;
     }
 }
 
@@ -315,14 +534,24 @@ struct MoveClick {
 fn testevent(
     trigger: On<MoveClick>,
     controller: Res<RtsController>,
-    mut navigators: Query<&mut NavigationDestination>,
+    rooms: Res<Rooms>,
+    room_q: Query<&room::Room>,
+    mut navigators: Query<(&mut NavigationDestination, &RoomId)>,
 ) {
     let Some(selected) = controller.selected_entity else {
         return;
     };
-    if let Ok(mut nav) = navigators.get_mut(selected) {
-        nav.0 = Some(trigger.event().pos);
-    }
+    let Ok((mut nav, room_id)) = navigators.get_mut(selected) else {
+        return;
+    };
+    // The click is in world space; the selected pet navigates in its room's
+    // local space, so rebase the destination onto the room centre.
+    let center = rooms
+        .by_id
+        .get(room_id)
+        .and_then(|e| room_q.get(*e).ok())
+        .map_or(Vec2::ZERO, |r| r.center);
+    nav.0 = Some(trigger.event().pos - center);
 }
 
 fn update_pet_visuals(time: Res<Time>, mut pet_query: Query<(&mut VirtualPet, &mut Sprite)>) {

@@ -1,0 +1,350 @@
+//! Rooms, doors, and the room-aware camera.
+//!
+//! A room is an entity that carries its background sprite and acts as the
+//! transform anchor for everything inside it — characters, items, doors and a
+//! dimming overlay are all parented to it. Because of that, relocating a room is
+//! a single transform write ([`move_room`]); Bevy's transform propagation drags
+//! the contents along. Rooms are placed automatically by the packing solver in
+//! [`crate::layout`], and door clicks glide the camera between them.
+
+use bevy::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+use crate::layout::{LayoutLink, LayoutNode, solve};
+
+/// Gap kept between packed rooms, and how long the solver relaxes for.
+const LAYOUT_MARGIN: f32 = 24.0;
+const LAYOUT_ITERATIONS: usize = 600;
+/// Fraction of the remaining distance the camera covers per second while gliding.
+const CAMERA_GLIDE: f32 = 8.0;
+/// Z of the per-room dimming overlay: above all room contents, below the UI.
+const DIM_Z: f32 = 50.0;
+
+pub struct RoomPlugin;
+
+impl Plugin for RoomPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<Rooms>()
+            .add_systems(Update, (size_rooms, run_layout, update_dim, camera_control).chain())
+            .add_observer(door_clicked);
+    }
+}
+
+/// Stable room identifier — authored as a constant, never an array index, so
+/// adding or reordering rooms never shifts existing ids (keeps saves valid).
+#[derive(
+    Component, Clone, Copy, PartialEq, Eq, Hash, Debug, Default, Serialize, Deserialize,
+)]
+pub struct RoomId(pub u32);
+
+/// The room entity (also holds the background [`Sprite`]). `center`/`half_size`
+/// mirror the transform and background size so other systems can read them
+/// without touching the room's `Transform` (avoids borrow clashes). They are
+/// kept in sync by [`move_room`] and [`size_rooms`].
+#[derive(Component, Clone, Debug)]
+pub struct Room {
+    pub id: RoomId,
+    pub center: Vec2,
+    /// Half the background size; `ZERO` until the image finishes loading.
+    pub half_size: Vec2,
+    pub collision: Handle<Image>,
+}
+
+/// Lookup table of live rooms plus which one the camera is focused on.
+#[derive(Resource, Default)]
+pub struct Rooms {
+    pub current: RoomId,
+    pub by_id: HashMap<RoomId, Entity>,
+    /// Set once the solver has placed the rooms (or a save supplied positions),
+    /// so layout runs exactly once.
+    pub laid_out: bool,
+}
+
+/// A clickable door, parented to its room. `target` is the room it leads to;
+/// `target_anchor` is the partner door's local position there, so the camera can
+/// glide to the doorway you arrive at.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct Door {
+    pub target: RoomId,
+    pub target_anchor: Vec2,
+}
+
+/// The clear-colour overlay shown over a room while it is not focused.
+#[derive(Component)]
+pub struct DimOverlay;
+
+/// 2D camera state. `offset` is the *target* centre — manual panning and door
+/// clicks move it, it is clamped each frame to the current room, and the
+/// camera's actual transform glides toward it.
+#[derive(Component, Clone, Debug)]
+pub struct CameraController {
+    pub offset: Vec2,
+    pub scale: f32,
+}
+
+/// Authoring description of one room: stable id, art, and a hook that spawns its
+/// entities as children at room-local coordinates.
+#[derive(Clone)]
+pub struct RoomDef {
+    pub id: RoomId,
+    pub background: &'static str,
+    pub collision: &'static str,
+    pub populate: Option<fn(&mut Commands, &AssetServer, Entity, RoomId)>,
+}
+
+/// A bidirectional door between two rooms, anchored at a local point in each.
+#[derive(Clone, Copy)]
+pub struct DoorLink {
+    pub a: RoomId,
+    pub a_anchor: Vec2,
+    pub b: RoomId,
+    pub b_anchor: Vec2,
+}
+
+/// The authored world kept around for the solver and for rebuilding on load.
+#[derive(Resource)]
+pub struct WorldDefs {
+    pub defs: Vec<RoomDef>,
+    pub links: Vec<DoorLink>,
+}
+
+/// Spawns the room entities (background, dim overlay) and their door children
+/// from the authoring data, registering each in the returned [`Rooms`]. Does not
+/// position or populate them — that is left to the solver / save load.
+pub fn spawn_rooms(
+    commands: &mut Commands,
+    assets: &AssetServer,
+    defs: &[RoomDef],
+    links: &[DoorLink],
+) -> Rooms {
+    let mut rooms = Rooms::default();
+    for (i, def) in defs.iter().enumerate() {
+        // Seed centres spread along x so the solver starts non-degenerate;
+        // overwritten once it settles (or by a loaded save).
+        let seed = Vec2::new(i as f32 * 400.0, 0.0);
+        let room = commands
+            .spawn((
+                Sprite::from_image(assets.load(def.background)),
+                Transform::from_translation(seed.extend(0.0)),
+                // The background must not eat clicks meant for doors/characters.
+                Pickable::IGNORE,
+                Room {
+                    id: def.id,
+                    center: seed,
+                    half_size: Vec2::ZERO,
+                    collision: assets.load(def.collision),
+                },
+                def.id,
+            ))
+            .with_children(|parent| {
+                parent.spawn((
+                    Sprite {
+                        color: Color::srgba(0.9, 0.9, 0.9, 0.5),
+                        custom_size: Some(Vec2::ZERO),
+                        ..default()
+                    },
+                    Transform::from_xyz(0.0, 0.0, DIM_Z),
+                    Pickable::IGNORE,
+                    DimOverlay,
+                    def.id,
+                ));
+            })
+            .id();
+        rooms.by_id.insert(def.id, room);
+    }
+
+    // Each link becomes a door child in both of its rooms.
+    for link in links {
+        if let Some(&room) = rooms.by_id.get(&link.a) {
+            spawn_door(commands, assets, room, link.a, link.a_anchor, link.b, link.b_anchor);
+        }
+        if let Some(&room) = rooms.by_id.get(&link.b) {
+            spawn_door(commands, assets, room, link.b, link.b_anchor, link.a, link.a_anchor);
+        }
+    }
+
+    rooms.current = defs.first().map(|d| d.id).unwrap_or_default();
+    rooms
+}
+
+fn spawn_door(
+    commands: &mut Commands,
+    assets: &AssetServer,
+    room: Entity,
+    room_id: RoomId,
+    anchor: Vec2,
+    target: RoomId,
+    target_anchor: Vec2,
+) {
+    commands.spawn((
+        Sprite::from_image(assets.load("obj/door.png")),
+        Transform::from_translation(anchor.extend(1.0)),
+        Pickable::default(),
+        Door { target, target_anchor },
+        room_id,
+        ChildOf(room),
+    ));
+}
+
+/// Relocates a room to `center`. Every entity in the room is parented to it, so
+/// transform propagation carries them along — this is the whole "move a room and
+/// its contents" primitive.
+pub fn move_room(room: &mut Room, transform: &mut Transform, center: Vec2) {
+    room.center = center;
+    transform.translation.x = center.x;
+    transform.translation.y = center.y;
+}
+
+/// Records each room's half-size once its background image is available, and
+/// stretches the dim overlay to cover the room.
+fn size_rooms(
+    images: Res<Assets<Image>>,
+    mut rooms: Query<(&mut Room, &Sprite, &Children), Without<DimOverlay>>,
+    mut overlays: Query<&mut Sprite, (With<DimOverlay>, Without<Room>)>,
+) {
+    for (mut room, sprite, children) in &mut rooms {
+        if room.half_size != Vec2::ZERO {
+            continue;
+        }
+        let Some(image) = images.get(&sprite.image) else {
+            continue;
+        };
+        let size = image.size_f32();
+        room.half_size = size / 2.0;
+        for child in children.iter() {
+            if let Ok(mut overlay) = overlays.get_mut(child) {
+                overlay.custom_size = Some(size);
+            }
+        }
+    }
+}
+
+/// Once every room knows its size (and a save hasn't already placed them), runs
+/// the packing solver and moves each room to its solved centre.
+fn run_layout(
+    mut rooms_res: ResMut<Rooms>,
+    world: Res<WorldDefs>,
+    mut q: Query<(&mut Room, &mut Transform)>,
+) {
+    if rooms_res.laid_out {
+        return;
+    }
+    if q.iter().any(|(room, _)| room.half_size == Vec2::ZERO) {
+        return; // sizes not all known yet
+    }
+
+    let mut nodes: Vec<LayoutNode> = q
+        .iter()
+        .map(|(room, _)| LayoutNode {
+            id: room.id,
+            half_size: room.half_size,
+            center: room.center,
+        })
+        .collect();
+    let links: Vec<LayoutLink> = world
+        .links
+        .iter()
+        .map(|l| LayoutLink { a: l.a, a_anchor: l.a_anchor, b: l.b, b_anchor: l.b_anchor })
+        .collect();
+    solve(&mut nodes, &links, LAYOUT_MARGIN, LAYOUT_ITERATIONS);
+
+    let centers: HashMap<RoomId, Vec2> = nodes.into_iter().map(|n| (n.id, n.center)).collect();
+    for (mut room, mut transform) in &mut q {
+        if let Some(&center) = centers.get(&room.id) {
+            move_room(&mut room, &mut transform, center);
+        }
+    }
+    rooms_res.laid_out = true;
+}
+
+/// Dims every room except the focused one.
+fn update_dim(
+    rooms: Res<Rooms>,
+    mut overlays: Query<(&RoomId, &mut Visibility), With<DimOverlay>>,
+) {
+    for (id, mut visibility) in &mut overlays {
+        *visibility = if *id == rooms.current {
+            Visibility::Hidden
+        } else {
+            Visibility::Visible
+        };
+    }
+}
+
+fn camera_control(
+    time: Res<Time>,
+    key: Res<ButtonInput<KeyCode>>,
+    rooms: Res<Rooms>,
+    room_q: Query<&Room>,
+    mut cam: Query<(&mut Transform, &mut CameraController)>,
+) {
+    let Some(room) = rooms.by_id.get(&rooms.current).and_then(|e| room_q.get(*e).ok()) else {
+        return;
+    };
+    for (mut transform, mut controller) in &mut cam {
+        // Manual zoom.
+        if key.pressed(KeyCode::Equal) {
+            controller.scale /= 1.0 + time.delta_secs();
+        }
+        if key.pressed(KeyCode::Minus) {
+            controller.scale *= 1.0 + time.delta_secs();
+        }
+        if key.just_pressed(KeyCode::Digit0) {
+            controller.scale = 1.0;
+        }
+        // Manual pan moves the target centre.
+        let speed = 250.0 * controller.scale;
+        if key.pressed(KeyCode::ArrowUp) {
+            controller.offset.y += speed * time.delta_secs();
+        }
+        if key.pressed(KeyCode::ArrowDown) {
+            controller.offset.y -= speed * time.delta_secs();
+        }
+        if key.pressed(KeyCode::ArrowRight) {
+            controller.offset.x += speed * time.delta_secs();
+        }
+        if key.pressed(KeyCode::ArrowLeft) {
+            controller.offset.x -= speed * time.delta_secs();
+        }
+        // Keep the camera centre within the current room's rect, so it can roam
+        // the whole room but never leaves the background.
+        let min = room.center - room.half_size;
+        let max = room.center + room.half_size;
+        controller.offset = controller.offset.clamp(min, max);
+        // Glide the actual camera toward the (clamped) target.
+        let t = (CAMERA_GLIDE * time.delta_secs()).min(1.0);
+        let pos = transform.translation.truncate().lerp(controller.offset, t);
+        transform.translation.x = pos.x;
+        transform.translation.y = pos.y;
+        transform.scale = Vec3::new(controller.scale, controller.scale, 1.0);
+    }
+}
+
+/// Clicking a door focuses its target room and glides the camera to the partner
+/// doorway.
+fn door_clicked(
+    press: On<Pointer<Press>>,
+    doors: Query<&Door>,
+    room_q: Query<&Room>,
+    mut rooms: ResMut<Rooms>,
+    mut cam: Query<&mut CameraController>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    let Ok(door) = doors.get(press.event_target()) else {
+        return;
+    };
+    rooms.current = door.target;
+    let arrival = rooms
+        .by_id
+        .get(&door.target)
+        .and_then(|e| room_q.get(*e).ok())
+        .map(|room| room.center + door.target_anchor);
+    if let Some(arrival) = arrival {
+        for mut controller in &mut cam {
+            controller.offset = arrival;
+        }
+    }
+}
