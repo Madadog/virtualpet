@@ -17,9 +17,10 @@ use std::path::Path;
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::behavior::{Gold, PLATE_FOOD, Plate};
 use crate::room::{Room, RoomId, Rooms, WorldDefs, move_room, spawn_rooms};
 use crate::virtualpet::VirtualPet;
-use crate::{CarriableKind, spawn_character, spawn_item};
+use crate::{BaseTint, CarriableKind, spawn_character, spawn_item};
 
 const SAVE_PATH: &str = "saves/world.ron";
 
@@ -44,6 +45,9 @@ impl Plugin for SavePlugin {
 #[derive(Serialize, Deserialize, Default, PartialEq, Debug)]
 pub struct SaveData {
     pub current: u32,
+    /// Player currency. `#[serde(default)]` keeps pre-economy saves loadable.
+    #[serde(default)]
+    pub gold: f32,
     pub rooms: Vec<RoomSave>,
     pub pets: Vec<PetSave>,
     pub items: Vec<ItemSave>,
@@ -68,6 +72,14 @@ pub struct ItemSave {
     pub room: u32,
     pub pos: [f32; 2],
     pub kind: CarriableKind,
+    /// Food left on a plate (ignored by other kinds). Defaults to a full plate so
+    /// pre-economy saves restore a stocked plate rather than an empty one.
+    #[serde(default = "default_food")]
+    pub food: f32,
+}
+
+fn default_food() -> f32 {
+    PLATE_FOOD
 }
 
 /// Holds a loaded save between the frame it is requested and the frame the rooms
@@ -107,12 +119,14 @@ fn load_keys(key: Res<ButtonInput<KeyCode>>, mut commands: Commands) {
 fn on_save_request(
     _trigger: On<SaveRequest>,
     rooms: Res<Rooms>,
+    gold: Res<Gold>,
     room_q: Query<&Room>,
-    pets: Query<(&RoomId, &Transform, &Sprite, &VirtualPet)>,
-    items: Query<(&RoomId, &Transform, &CarriableKind)>,
+    pets: Query<(&RoomId, &Transform, &BaseTint, &VirtualPet)>,
+    items: Query<(&RoomId, &Transform, &CarriableKind, Option<&Plate>)>,
 ) {
     let mut data = SaveData {
         current: rooms.current.0,
+        gold: gold.0,
         ..default()
     };
     for room in &room_q {
@@ -121,8 +135,9 @@ fn on_save_request(
             center: room.center.to_array(),
         });
     }
-    for (id, transform, sprite, pet) in &pets {
-        let c = sprite.color.to_srgba();
+    for (id, transform, base, pet) in &pets {
+        // Store the authored colour, not the momentary hunger tint.
+        let c = base.0.to_srgba();
         data.pets.push(PetSave {
             room: id.0,
             pos: [transform.translation.x, transform.translation.y],
@@ -130,11 +145,12 @@ fn on_save_request(
             pet: pet.clone(),
         });
     }
-    for (id, transform, kind) in &items {
+    for (id, transform, kind, plate) in &items {
         data.items.push(ItemSave {
             room: id.0,
             pos: [transform.translation.x, transform.translation.y],
             kind: *kind,
+            food: plate.map_or(0.0, |p| p.food),
         });
     }
     match ron::ser::to_string_pretty(&data, ron::ser::PrettyConfig::default()) {
@@ -180,6 +196,7 @@ fn apply_load(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
     pending: Option<Res<PendingLoad>>,
+    mut gold: ResMut<Gold>,
     rooms: Res<Rooms>,
     mut room_q: Query<(&mut Room, &mut Transform)>,
 ) {
@@ -229,9 +246,11 @@ fn apply_load(
                 RoomId(item.room),
                 item.kind,
                 Vec2::from(item.pos),
+                item.food,
             );
         }
     }
+    gold.0 = data.gold;
 
     commands.remove_resource::<PendingLoad>();
     info!("world loaded");
@@ -245,6 +264,7 @@ mod tests {
     fn save_round_trips_through_ron() {
         let data = SaveData {
             current: 1,
+            gold: 42.0,
             rooms: vec![
                 RoomSave { id: 0, center: [10.0, -5.0] },
                 RoomSave { id: 1, center: [300.0, 0.0] },
@@ -255,14 +275,20 @@ mod tests {
                 color: [0.1, 0.2, 0.3, 1.0],
                 pet: VirtualPet::new("Pochi".to_string()),
             }],
-            items: vec![ItemSave {
-                room: 0,
-                pos: [0.0, -7.0],
-                kind: CarriableKind::Plate,
-            }],
+            items: vec![
+                ItemSave { room: 0, pos: [0.0, -7.0], kind: CarriableKind::Plate, food: 3.5 },
+                ItemSave { room: 0, pos: [40.0, -50.0], kind: CarriableKind::Treadmill, food: 0.0 },
+            ],
         };
         let text = ron::ser::to_string_pretty(&data, ron::ser::PrettyConfig::default()).unwrap();
         let back: SaveData = ron::from_str(&text).unwrap();
         assert_eq!(data, back);
+
+        // A pre-economy save (no `gold`/`food` fields) still loads, defaulting
+        // gold to 0 and plates to full.
+        let legacy = "(current:0,rooms:[],pets:[],items:[(room:0,pos:(0.0,0.0),kind:Plate)])";
+        let parsed: SaveData = ron::from_str(legacy).unwrap();
+        assert_eq!(parsed.gold, 0.0);
+        assert_eq!(parsed.items[0].food, PLATE_FOOD);
     }
 }

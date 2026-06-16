@@ -9,11 +9,15 @@ use crate::room::{
 };
 use crate::rts::{NavigationDestination, RtsController, RtsPlugin, Selectable};
 use crate::automation::{Action, AutomationActive, ScenarioPlugin, ScreenshotPlugin};
+use crate::behavior::{
+    EconomyPlugin, FoodPellets, PLATE_FOOD, PetActivity, Plate, Treadmill, pet_behavior, seek_food,
+};
 use crate::save::SavePlugin;
 use crate::virtualpet::VirtualPet;
 
 mod animation;
 mod automation;
+mod behavior;
 mod layout;
 mod room;
 mod rts;
@@ -45,6 +49,7 @@ fn main() {
         RoomPlugin,
         SavePlugin,
         ScreenshotPlugin,
+        EconomyPlugin,
     ))
     .insert_resource(ClearColor(Color::srgb(0.9, 0.9, 0.9)))
     .insert_resource(Cursor {
@@ -56,7 +61,9 @@ fn main() {
     .add_systems(Update, (handle_click, carry_follow_cursor))
     .add_systems(
         FixedUpdate,
-        (sprite_movement, animate_walk, tick_animations).chain(),
+        // seek_food sets destinations; movement consumes them; pet_behavior then
+        // acts on where pets ended up (eating/running) and animate_walk reflects it.
+        (seek_food, sprite_movement, pet_behavior, animate_walk, tick_animations).chain(),
     )
     .add_observer(testevent)
     .add_observer(carry_on_press);
@@ -89,6 +96,15 @@ fn scenario(name: &str) -> Vec<Action> {
             Action::Wait(15),
             Action::Exit,
         ],
+        // Home scene exercising the new mechanics: a hungry pet walks to the
+        // plate and eats while another runs the treadmill for gold.
+        "economy" => vec![
+            Action::WaitReady,
+            Action::Wait(90),
+            Action::Shot("10_economy"),
+            Action::Wait(15),
+            Action::Exit,
+        ],
         _ => vec![
             Action::WaitReady,
             Action::Wait(20),
@@ -115,11 +131,21 @@ pub struct Carriable {
     pub weight: usize,
 }
 
-/// Identifies what a carriable is, so it can be respawned from a save.
+/// Identifies a saved object so it can be respawned from a save. Despite the
+/// name, not everything here is liftable — a [`CarriableKind::Treadmill`] is
+/// fixed furniture (see [`spawn_item`]); the enum is the shared save key.
 #[derive(Clone, Copy, Debug, PartialEq, Component, Serialize, Deserialize)]
 pub enum CarriableKind {
     Plate,
+    Treadmill,
 }
+
+/// A pet's authored (un-tinted) sprite colour. Hunger temporarily reddens the
+/// displayed colour (see [`update_pet_visuals`]); keeping the base here lets that
+/// tint be recomputed cleanly each frame instead of compounding, and lets saves
+/// store the real colour rather than a momentary hunger tint.
+#[derive(Clone, Copy, Debug, Component)]
+pub struct BaseTint(pub Color);
 
 #[derive(Clone, Debug, Component)]
 struct Hitbox {
@@ -164,25 +190,23 @@ fn world_links() -> Vec<DoorLink> {
 }
 
 fn populate_home(commands: &mut Commands, asset_server: &AssetServer, room: Entity, id: RoomId) {
-    spawn_character(
-        commands,
-        room,
-        asset_server,
-        id,
-        VirtualPet::new("Pochi".to_string()),
-        Vec2::new(-30.0, -55.0),
-        Color::srgb(0.6, 0.8, 1.0),
-    );
+    // Pochi starts hungry, so she heads straight for the plate and eats.
+    let mut pochi = VirtualPet::new("Pochi".to_string());
+    pochi.hunger = 9.0;
+    spawn_character(commands, room, asset_server, id, pochi, Vec2::new(-30.0, -55.0), Color::srgb(0.6, 0.8, 1.0));
+    // Tama stands on the treadmill, running for gold.
+    let treadmill = Vec2::new(40.0, -50.0);
+    spawn_item(commands, room, asset_server, id, CarriableKind::Treadmill, treadmill, 0.0);
     spawn_character(
         commands,
         room,
         asset_server,
         id,
         VirtualPet::new("Tama".to_string()),
-        Vec2::new(40.0, -50.0),
+        treadmill,
         Color::srgb(1.0, 0.8, 0.6),
     );
-    spawn_item(commands, room, asset_server, id, CarriableKind::Plate, Vec2::new(0.0, -70.0));
+    spawn_item(commands, room, asset_server, id, CarriableKind::Plate, Vec2::new(0.0, -70.0), PLATE_FOOD);
 }
 
 fn populate_outside(commands: &mut Commands, asset_server: &AssetServer, room: Entity, id: RoomId) {
@@ -264,6 +288,8 @@ pub(crate) fn spawn_character(
             color: tint,
             ..default()
         },
+        BaseTint(tint),
+        PetActivity::default(),
         Anchor(Vec2::new(0.0, -0.5)),
         Transform::from_xyz(local_pos.x, local_pos.y, 1.0),
         NavigationDestination(None),
@@ -301,6 +327,7 @@ pub(crate) fn spawn_item(
     room_id: RoomId,
     kind: CarriableKind,
     local_pos: Vec2,
+    food: f32,
 ) {
     match kind {
         CarriableKind::Plate => {
@@ -315,6 +342,7 @@ pub(crate) fn spawn_item(
                 Pickable::default(),
                 Hitbox::new(10.0, 10.0),
                 CarriableKind::Plate,
+                Plate { food },
                 room_id,
                 ChildOf(room),
                 children![(
@@ -323,6 +351,33 @@ pub(crate) fn spawn_item(
                         ..default()
                     },
                     Transform::from_xyz(0.0, 0.0, 0.5),
+                    // Marked so it can be hidden once the plate is eaten empty.
+                    FoodPellets,
+                )],
+            ));
+        }
+        CarriableKind::Treadmill => {
+            // Fixed furniture: no `Carriable`/`Pickable`, so it can't be lifted —
+            // pets run on it for gold (see `behavior::pet_behavior`). Drawn as a
+            // simple base with a lighter belt stripe until it has real art.
+            commands.spawn((
+                Sprite {
+                    color: Color::srgb(0.25, 0.25, 0.3),
+                    custom_size: Some(Vec2::new(54.0, 30.0)),
+                    ..default()
+                },
+                Transform::from_xyz(local_pos.x, local_pos.y, 0.4),
+                Treadmill,
+                CarriableKind::Treadmill,
+                room_id,
+                ChildOf(room),
+                children![(
+                    Sprite {
+                        color: Color::srgb(0.5, 0.5, 0.55),
+                        custom_size: Some(Vec2::new(50.0, 14.0)),
+                        ..default()
+                    },
+                    Transform::from_xyz(0.0, 2.0, 0.1),
                 )],
             ));
         }
@@ -395,10 +450,19 @@ fn sprite_movement(
 }
 
 fn animate_walk(
-    mut sprite_position: Query<(&Transform, &NavigationDestination, &mut SpriteAnimator)>,
+    mut sprite_position: Query<(
+        &Transform,
+        &NavigationDestination,
+        &PetActivity,
+        &mut SpriteAnimator,
+    )>,
 ) {
-    for (transform, target, mut animator) in &mut sprite_position {
-        if let Some(dest) = target.0 {
+    for (transform, target, activity, mut animator) in &mut sprite_position {
+        // Running on a treadmill plays the walk cycle in place; otherwise the
+        // animation follows whether the pet is travelling to a destination.
+        if *activity == PetActivity::Running {
+            animator.animation_index = AnimationIndex::Walking;
+        } else if let Some(dest) = target.0 {
             let dir = (dest - transform.translation.truncate()).normalize_or_zero();
             animator.direction = Dir2::from_xy(dir.x, dir.y).unwrap_or(animator.direction);
             animator.animation_index = AnimationIndex::Walking;
@@ -609,19 +673,22 @@ fn testevent(
     nav.0 = Some(trigger.event().pos - center);
 }
 
-fn update_pet_visuals(time: Res<Time>, mut pet_query: Query<(&mut VirtualPet, &mut Sprite)>) {
-    for (mut pet, mut sprite) in &mut pet_query {
+fn update_pet_visuals(
+    time: Res<Time>,
+    mut pet_query: Query<(&mut VirtualPet, &BaseTint, &mut Sprite)>,
+) {
+    for (mut pet, base, mut sprite) in &mut pet_query {
         pet.update_stats(time.delta_secs());
 
-        let hunger_level = pet.hunger;
-        let mut new_color = sprite.color;
-
-        if hunger_level < 2.0 {
-            new_color = Color::srgb(1.0, 0.0, 0.0).mix(&sprite.color, 0.5);
-        } else if hunger_level < 5.0 {
-            new_color = Color::srgb(1.0, 0.8, 0.0).mix(&sprite.color, 0.3);
-        }
-
-        sprite.color = new_color;
+        // Higher hunger = hungrier (time raises it, eating lowers it). A hungry
+        // pet reddens; a fed one returns to its base colour. Always recomputed
+        // from `base` so the tint never compounds frame to frame.
+        sprite.color = if pet.hunger > 8.0 {
+            Color::srgb(1.0, 0.2, 0.2).mix(&base.0, 0.5)
+        } else if pet.hunger > 6.0 {
+            Color::srgb(1.0, 0.8, 0.0).mix(&base.0, 0.4)
+        } else {
+            base.0
+        };
     }
 }
