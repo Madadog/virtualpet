@@ -13,6 +13,7 @@ use crate::behavior::{
     BeltFrames, EconomyPlugin, FoodPellets, PLATE_FOOD, PetActivity, Plate, Treadmill, pet_behavior,
     seek_food,
 };
+use crate::fish::{FRONT_Z, FishPlugin, fish_bundle};
 use crate::gold::GoldPlugin;
 use crate::outline::OutlinePlugin;
 use crate::save::SavePlugin;
@@ -21,6 +22,7 @@ use crate::virtualpet::VirtualPet;
 mod animation;
 mod automation;
 mod behavior;
+mod fish;
 mod gold;
 mod layout;
 mod outline;
@@ -61,6 +63,7 @@ fn main() {
         EconomyPlugin,
         GoldPlugin,
         OutlinePlugin,
+        FishPlugin,
     ))
     .insert_resource(ClearColor(Color::srgb(0.9, 0.9, 0.9)))
     .insert_resource(Cursor {
@@ -152,6 +155,20 @@ fn scenario(name: &str) -> Vec<Action> {
             Action::CursorTo(ROOM_HOME, Vec2::new(-60.0, -75.0)),
             Action::Wait(60),
             Action::Shot("44_banked"),
+            Action::Wait(5),
+            Action::Exit,
+        ],
+        // The fish swimming around its tank, a few seconds apart.
+        "fish" => vec![
+            Action::WaitReady,
+            Action::Wait(30),
+            Action::Shot("60_fish"),
+            Action::Wait(45),
+            Action::Shot("61_fish"),
+            Action::Wait(45),
+            Action::Shot("62_fish"),
+            Action::Wait(45),
+            Action::Shot("63_fish"),
             Action::Wait(5),
             Action::Exit,
         ],
@@ -524,7 +541,8 @@ pub(crate) fn spawn_item(
         }
         CarriableKind::FishTank => {
             // Anchored at its base, so its position is where it stands on the
-            // floor — that's the point checked when it is set down.
+            // floor — that's the point checked when it is set down. A fish
+            // swims inside, behind the plants and rock of the front layer.
             commands.spawn((
                 Sprite::from_image(asset_server.load("obj/fish_tank.png")),
                 Anchor::BOTTOM_CENTER,
@@ -534,6 +552,14 @@ pub(crate) fn spawn_item(
                 CarriableKind::FishTank,
                 room_id,
                 ChildOf(room),
+                children![
+                    fish_bundle(asset_server, local_pos),
+                    (
+                        Sprite::from_image(asset_server.load("obj/fish_tank_front.png")),
+                        Anchor::BOTTOM_CENTER,
+                        Transform::from_xyz(0.0, 0.0, FRONT_Z),
+                    ),
+                ],
             ));
         }
     }

@@ -78,6 +78,7 @@ pub struct Door {
 /// wall, and the side walls get the slanted door (mirrored for the right wall).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wall {
+    #[allow(dead_code, reason = "no back-wall door is linked yet; ready for when one is")]
     Back,
     Left,
     Right,
