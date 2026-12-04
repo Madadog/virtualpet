@@ -42,7 +42,7 @@ pub struct OutlinePlugin;
 impl Plugin for OutlinePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<OutlineCache>()
-            .add_systems(Update, track_hover)
+            .add_systems(Update, (track_hover, drop_stale_outlines))
             .add_systems(PostUpdate, (update_outlines, sync_outlines).chain());
     }
 }
@@ -99,19 +99,41 @@ fn update_outlines(
     }
 }
 
+/// Despawns the outline children that [`sync_outlines`] hid last frame
+/// because their owner lost its [`Outline`].
+///
+/// Not done straight away in `PostUpdate`: Bevy's sprite renderer queues a
+/// material insert there for every sprite that changed, and a despawn applied
+/// first makes that insert fail (and panic). Here, in `Update`, they're gone
+/// before it looks.
+fn drop_stale_outlines(
+    mut commands: Commands,
+    outlined: Query<(), With<Outline>>,
+    outline_sprites: Query<(Entity, &ChildOf), With<OutlineSprite>>,
+) {
+    for (entity, parent) in &outline_sprites {
+        if !outlined.contains(parent.parent()) {
+            commands.entity(entity).despawn();
+        }
+    }
+}
+
 /// Keeps each outlined sprite's outline child matching its current frame,
-/// flip and anchor, and removes outline children whose parent lost [`Outline`].
+/// flip and anchor, and hides outline children whose parent lost [`Outline`]
+/// (until [`drop_stale_outlines`] despawns them).
 fn sync_outlines(
     mut commands: Commands,
     mut cache: ResMut<OutlineCache>,
     mut images: ResMut<Assets<Image>>,
     outlined: Query<(Entity, &Outline, &Sprite, &Anchor, Option<&Children>)>,
-    mut outline_sprites: Query<(Entity, &ChildOf, &mut Sprite, &mut Anchor), (With<OutlineSprite>, Without<Outline>)>,
+    mut outline_sprites: Query<
+        (&ChildOf, &mut Sprite, &mut Anchor, &mut Visibility),
+        (With<OutlineSprite>, Without<Outline>),
+    >,
 ) {
-    // Drop outlines whose owner is no longer outlined.
-    for (entity, parent, _, _) in &outline_sprites {
+    for (parent, _, _, mut vis) in &mut outline_sprites {
         if !outlined.contains(parent.parent()) {
-            commands.entity(entity).despawn();
+            vis.set_if_neq(Visibility::Hidden);
         }
     }
     for (entity, outline, sprite, anchor, kids) in &outlined {
@@ -136,16 +158,19 @@ fn sync_outlines(
             .find(|c| outline_sprites.contains(*c));
         match existing {
             Some(child) => {
-                let (_, _, mut s, mut a) = outline_sprites.get_mut(child).unwrap();
-                if s.image != handle {
+                let (_, mut s, mut a, mut vis) = outline_sprites.get_mut(child).unwrap();
+                // Only touch what differs, so the sprite isn't re-uploaded
+                // every frame.
+                if s.image != handle || s.flip_x != sprite.flip_x || s.flip_y != sprite.flip_y || s.color != outline.0 {
                     s.image = handle;
+                    s.flip_x = sprite.flip_x;
+                    s.flip_y = sprite.flip_y;
+                    s.color = outline.0;
                 }
-                s.flip_x = sprite.flip_x;
-                s.flip_y = sprite.flip_y;
-                s.color = outline.0;
                 if *a != child_anchor {
                     *a = child_anchor;
                 }
+                vis.set_if_neq(Visibility::Inherited);
             }
             None => {
                 commands.spawn((
