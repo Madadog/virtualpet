@@ -245,6 +245,7 @@ fn on_save_request(
     pets: Query<(&RoomId, &Transform, &BaseTint, &VirtualPet)>,
     items: Query<(&RoomId, &Transform, &CarriableKind, Option<&Plate>, Option<&CarriedByCursor>)>,
     coins: Query<(&RoomId, &Coin)>,
+    tower: Option<Res<crate::tower::Tower>>,
 ) {
     let mut data = SaveData {
         version: SAVE_VERSION,
@@ -263,6 +264,16 @@ fn on_save_request(
             pos: [transform.translation.x, transform.translation.y],
             color: [c.red, c.green, c.blue, c.alpha],
             pet: pet.clone(),
+        });
+    }
+    // Pets on their way home from the tower are saved home already.
+    for back in tower.iter().flat_map(|t| t.respawns.iter()) {
+        let c = back.tint.to_srgba();
+        data.pets.push(PetSave {
+            room: ROOM_HOME.0,
+            pos: crate::tower::RESPAWN_SPOT.to_array(),
+            color: [c.red, c.green, c.blue, c.alpha],
+            pet: back.revived(),
         });
     }
     for (id, transform, kind, plate, carried) in &items {
@@ -342,6 +353,7 @@ fn apply_load(
     mut inventory: ResMut<Inventory>,
     mut rooms: ResMut<Rooms>,
     room_q: Query<&Room>,
+    world: Res<WorldDefs>,
 ) {
     let Some(pending) = pending else {
         return;
@@ -354,6 +366,7 @@ fn apply_load(
     }
 
     unlocked.0 = data.unlocked.iter().map(|&id| RoomId(id)).collect();
+    unlocked.open_dependents(&world.defs);
     // The start room is always open.
     unlocked.0.insert(ROOM_HOME);
     if !unlocked.contains(rooms.current) {

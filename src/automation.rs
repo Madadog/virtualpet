@@ -104,8 +104,14 @@ pub enum Action {
     SelectSlot(usize),
     /// Put the mouse cursor on one of the shop's spots.
     CursorToShopSpot(usize),
-    /// Open every room.
+    /// Open every room (but the tower's floors, which are won).
     UnlockAll,
+    /// Open the tower's floors up to this one.
+    OpenFloors(u32),
+    /// Set the named pet's level.
+    PetLevel(&'static str, u32),
+    /// Set the named pet's health.
+    PetHealth(&'static str, f32),
     /// Press the left mouse button.
     MouseDown,
     /// Release the left mouse button.
@@ -155,7 +161,7 @@ fn run_scenario(
     mut windows: Query<(Entity, &mut Window)>,
     camera: Query<(&Camera, &GlobalTransform)>,
     items: Query<(&CarriableKind, &RoomId, &GlobalTransform)>,
-    pets: Query<(&VirtualPet, &GlobalTransform)>,
+    mut pets: Query<(&mut VirtualPet, &GlobalTransform)>,
     slots: Query<(&Slot, &UiGlobalTransform, &ComputedNode)>,
     grip: Query<(&UiGlobalTransform, &ComputedNode), With<Grip>>,
     spots: Query<(&ShopSpot, &GlobalTransform)>,
@@ -194,6 +200,28 @@ fn run_scenario(
                     controller.offset = center;
                     controller.settle = true;
                 }
+            }
+            true
+        }
+        Action::OpenFloors(n) => {
+            world.unlocked.0.extend((1..=n).map(crate::tower::floor_room));
+            true
+        }
+        Action::PetLevel(name, level) => {
+            match pets.iter_mut().find(|(p, _)| p.name == name) {
+                Some((mut p, _)) => {
+                    p.level = level;
+                    p.health = p.max_health();
+                    p.energy = p.max_energy();
+                }
+                None => warn!("scenario: no pet {name}"),
+            }
+            true
+        }
+        Action::PetHealth(name, health) => {
+            match pets.iter_mut().find(|(p, _)| p.name == name) {
+                Some((mut p, _)) => p.health = health,
+                None => warn!("scenario: no pet {name}"),
             }
             true
         }
@@ -279,7 +307,8 @@ fn run_scenario(
             true
         }
         Action::UnlockAll => {
-            world.unlocked.0.extend(world.defs.defs.iter().map(|d| d.id));
+            // Tower floors above the first are won, not bought.
+            world.unlocked.0.extend(world.defs.defs.iter().filter(|d| !d.earned).map(|d| d.id));
             true
         }
         Action::CursorTo(room, local) => {

@@ -8,7 +8,7 @@
 //! all, and the camera keeps to the rooms that are open. Hovering a door, or
 //! a room that isn't the current one, shows the tooltip.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
@@ -37,6 +37,7 @@ impl Plugin for UnlockPlugin {
         app.init_resource::<UnlockedRooms>()
             .init_resource::<Denied>()
             .add_systems(Startup, setup_tooltip)
+            .init_resource::<DoorNotes>()
             .add_systems(Update, (sync_locks, update_tooltip))
             .add_observer(door_clicked)
             .add_observer(dimmed_room_clicked);
@@ -50,13 +51,48 @@ pub struct UnlockedRooms(pub HashSet<RoomId>);
 impl UnlockedRooms {
     /// The rooms a new game starts with.
     pub fn starting(defs: &[RoomDef]) -> Self {
-        Self(defs.iter().filter(|d| d.starts_unlocked).map(|d| d.id).collect())
+        let mut unlocked = Self(defs.iter().filter(|d| d.starts_unlocked).map(|d| d.id).collect());
+        unlocked.open_dependents(defs);
+        unlocked
     }
 
     pub fn contains(&self, id: RoomId) -> bool {
         self.0.contains(&id)
     }
+
+    /// Opens `id` and every room that opens with it.
+    pub fn open(&mut self, id: RoomId, defs: &[RoomDef]) {
+        self.0.insert(id);
+        self.open_dependents(defs);
+    }
+
+    /// Opens every room whose [`RoomDef::unlocked_with`] room is open (and
+    /// theirs, and so on). Saves from before a dependent room existed get it
+    /// this way too.
+    pub fn open_dependents(&mut self, defs: &[RoomDef]) {
+        loop {
+            let more: Vec<RoomId> = defs
+                .iter()
+                .filter(|d| !self.contains(d.id) && d.unlocked_with.is_some_and(|w| self.contains(w)))
+                .map(|d| d.id)
+                .collect();
+            if more.is_empty() {
+                return;
+            }
+            self.0.extend(more);
+        }
+    }
 }
+
+/// On a door that does something else when clicked (the tower's entrance):
+/// [`door_clicked`] leaves it alone.
+#[derive(Component)]
+pub struct ScriptedDoor;
+
+/// What the tooltip's last line says over particular doors, instead of the
+/// usual: the text and whether it reads as good news.
+#[derive(Resource, Default)]
+pub struct DoorNotes(pub HashMap<Entity, (String, bool)>);
 
 /// Counts down after a refused purchase: the tooltip shakes and its price
 /// shows red meanwhile.
@@ -65,16 +101,19 @@ struct Denied(f32);
 
 /// Pays for room `def` out of `gold` and unlocks it. Already unlocked costs
 /// nothing; short of gold, returns how much more is needed and changes nothing.
-pub fn buy_room(def: &RoomDef, gold: &mut Gold, unlocked: &mut UnlockedRooms) -> Result<(), u32> {
+pub fn buy_room(def: &RoomDef, defs: &[RoomDef], gold: &mut Gold, unlocked: &mut UnlockedRooms) -> Result<(), u32> {
     if unlocked.contains(def.id) {
         return Ok(());
+    }
+    if !def.for_sale() {
+        return Err(0);
     }
     let price = def.price as f32;
     if gold.0 + 1e-3 < price {
         return Err((price - gold.0).ceil() as u32);
     }
     gold.0 = (gold.0 - price).max(0.0);
-    unlocked.0.insert(def.id);
+    unlocked.open(def.id, defs);
     Ok(())
 }
 
@@ -85,7 +124,7 @@ fn door_clicked(
     assets: Res<AssetServer>,
     art: Res<CoinArt>,
     world: Res<WorldDefs>,
-    doors: Query<(&Door, &GlobalTransform)>,
+    doors: Query<(&Door, &GlobalTransform), Without<ScriptedDoor>>,
     room_q: Query<&Room>,
     mut unlocked: ResMut<UnlockedRooms>,
     mut gold: ResMut<Gold>,
@@ -103,7 +142,7 @@ fn door_clicked(
         return;
     };
     if !unlocked.contains(def.id) {
-        if buy_room(def, &mut gold, &mut unlocked).is_err() {
+        if buy_room(def, &world.defs, &mut gold, &mut unlocked).is_err() {
             denied.0 = 0.5;
             play(&mut commands, &assets, "sfx/denied.ogg");
             return;
@@ -215,10 +254,23 @@ fn setup_tooltip(mut commands: Commands, assets: Res<AssetServer>) {
 
 /// What the tooltip says about room `def`, reached through a door if `door`.
 /// Returns the status line and its colour.
-fn status_line(def: &RoomDef, door: bool, unlocked: &UnlockedRooms, gold: f32, denied: bool) -> (String, Color) {
+fn status_line(
+    def: &RoomDef,
+    with: Option<&RoomDef>,
+    door: bool,
+    unlocked: &UnlockedRooms,
+    gold: f32,
+    denied: bool,
+) -> (String, Color) {
     if unlocked.contains(def.id) {
         let hint = if door { "Click to go in" } else { "Click to go here" };
         return (hint.to_string(), TIP_HINT);
+    }
+    if let Some(with) = with {
+        return (format!("Locked · opens with the {}", with.name), TIP_NO);
+    }
+    if def.earned {
+        return ("Locked · clear the floor below to open".to_string(), TIP_NO);
     }
     let price = def.price;
     let short = (price as f32 - gold).ceil().max(0.0) as u32;
@@ -241,7 +293,8 @@ fn update_tooltip(
     gold: Res<Gold>,
     mut denied: ResMut<Denied>,
     windows: Query<&Window>,
-    doors: Query<(&Door, &Hovered)>,
+    notes: Res<DoorNotes>,
+    doors: Query<(Entity, &Door, &Hovered)>,
     overlays: Query<(&RoomId, &Hovered, &InheritedVisibility), With<DimOverlay>>,
     mut tip: Query<(&mut Node, &ComputedNode), With<Tooltip>>,
     mut name: Query<&mut Text, (With<TipName>, Without<TipDesc>, Without<TipStatus>)>,
@@ -253,7 +306,9 @@ fn update_tooltip(
         return;
     };
     // A door wins over the room it's in; rooms count only while dimmed.
-    let hovered = doors.iter().find(|(_, h)| h.0).map(|(d, _)| (d.target, true)).or_else(|| {
+    let hovered_door = doors.iter().find(|(.., h)| h.0);
+    let note = hovered_door.and_then(|(e, ..)| notes.0.get(&e));
+    let hovered = hovered_door.map(|(_, d, _)| (d.target, true)).or_else(|| {
         overlays
             .iter()
             .find(|(id, h, vis)| h.0 && vis.get() && **id != rooms.current)
@@ -270,7 +325,11 @@ fn update_tooltip(
         node.display = Display::None;
         return;
     };
-    let (line, color) = status_line(def, door, &unlocked, gold.0, denied.0 > 0.0);
+    let with = def.unlocked_with.and_then(|w| world.get(w));
+    let (line, color) = match note {
+        Some((text, good)) => (text.clone(), if *good { TIP_OK } else { TIP_NO }),
+        None => status_line(def, with, door, &unlocked, gold.0, denied.0 > 0.0),
+    };
     for mut t in &mut name {
         t.set_if_neq(Text::new(def.name));
     }
@@ -312,6 +371,8 @@ mod tests {
             description: "A room.",
             price,
             starts_unlocked: false,
+            unlocked_with: None,
+            earned: false,
             art: RoomArt::Painted { background: "", collision: "" },
             populate: None,
             decorate: None,
@@ -323,11 +384,11 @@ mod tests {
         let room = def(3, 50);
         let mut unlocked = UnlockedRooms::default();
         let mut gold = Gold(60.0);
-        assert_eq!(buy_room(&room, &mut gold, &mut unlocked), Ok(()));
+        assert_eq!(buy_room(&room, &[], &mut gold, &mut unlocked), Ok(()));
         assert!(unlocked.contains(RoomId(3)));
         assert_eq!(gold.0, 10.0);
         // Already open: free.
-        assert_eq!(buy_room(&room, &mut gold, &mut unlocked), Ok(()));
+        assert_eq!(buy_room(&room, &[], &mut gold, &mut unlocked), Ok(()));
         assert_eq!(gold.0, 10.0);
     }
 
@@ -336,7 +397,7 @@ mod tests {
         let room = def(4, 100);
         let mut unlocked = UnlockedRooms::default();
         let mut gold = Gold(64.5);
-        assert_eq!(buy_room(&room, &mut gold, &mut unlocked), Err(36));
+        assert_eq!(buy_room(&room, &[], &mut gold, &mut unlocked), Err(36));
         assert!(!unlocked.contains(RoomId(4)));
         assert_eq!(gold.0, 64.5);
     }
@@ -345,14 +406,14 @@ mod tests {
     fn status_says_what_a_door_costs() {
         let room = def(5, 100);
         let unlocked = UnlockedRooms::default();
-        let (line, color) = status_line(&room, true, &unlocked, 120.0, false);
+        let (line, color) = status_line(&room, None, true, &unlocked, 120.0, false);
         assert_eq!(line, "Locked · click to unlock for 100 gold");
         assert_eq!(color, TIP_OK);
-        let (line, color) = status_line(&room, true, &unlocked, 30.0, false);
+        let (line, color) = status_line(&room, None, true, &unlocked, 30.0, false);
         assert_eq!(line, "Locked · 100 gold (need 70 more)");
         assert_eq!(color, TIP_NO);
         let open = UnlockedRooms([RoomId(5)].into());
-        assert_eq!(status_line(&room, true, &open, 0.0, false).0, "Click to go in");
+        assert_eq!(status_line(&room, None, true, &open, 0.0, false).0, "Click to go in");
     }
 
     #[test]
@@ -362,5 +423,36 @@ mod tests {
         let b = def(1, 10);
         let unlocked = UnlockedRooms::starting(&[a, b]);
         assert!(unlocked.contains(RoomId(0)) && !unlocked.contains(RoomId(1)));
+    }
+
+    #[test]
+    fn rooms_open_with_the_room_they_hang_off() {
+        let hall = def(3, 50);
+        let mut west = def(9, 0);
+        west.unlocked_with = Some(RoomId(3));
+        let mut floor = def(100, 0);
+        floor.unlocked_with = Some(RoomId(9));
+        let defs = [hall.clone(), west.clone(), floor.clone()];
+        let mut unlocked = UnlockedRooms::default();
+        // Not for sale on their own.
+        assert_eq!(buy_room(&west, &defs, &mut Gold(999.0), &mut unlocked), Err(0));
+        assert!(!unlocked.contains(RoomId(9)));
+        assert_eq!(status_line(&west, Some(&hall), true, &unlocked, 999.0, false).0, "Locked · opens with the Test");
+        // Buying the hall opens the chain.
+        assert_eq!(buy_room(&hall, &defs, &mut Gold(60.0), &mut unlocked), Ok(()));
+        assert!(unlocked.contains(RoomId(9)) && unlocked.contains(RoomId(100)));
+        // An old save with just the hall open gets them too.
+        let mut old = UnlockedRooms([RoomId(3)].into());
+        old.open_dependents(&defs);
+        assert_eq!(old, unlocked);
+    }
+
+    #[test]
+    fn earned_rooms_cant_be_bought() {
+        let mut floor = def(101, 0);
+        floor.earned = true;
+        let mut unlocked = UnlockedRooms::default();
+        assert_eq!(buy_room(&floor, &[], &mut Gold(999.0), &mut unlocked), Err(0));
+        assert_eq!(status_line(&floor, None, true, &unlocked, 999.0, false).0, "Locked · clear the floor below to open");
     }
 }

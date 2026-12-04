@@ -65,6 +65,9 @@ pub enum WallPattern {
     Stripes(u32),
     /// A dot every `n` px, offset on alternate rows.
     Dots(u32),
+    /// Brickwork: courses `h` px tall of bricks `w` px long, staggered by half
+    /// a brick on alternate courses, with mortar lines between.
+    Bricks { w: u32, h: u32 },
 }
 
 /// Pastel wall/floor pairs the seeded styles choose from.
@@ -193,9 +196,25 @@ impl RoomShape {
                     let row = y.div_euclid(n);
                     y.rem_euclid(n) == n / 2 && (x + row * (n / 2)).rem_euclid(n) == 0
                 }
+                WallPattern::Bricks { .. } => false,
             };
             if marked {
                 c = shade(s.wall, 0.94);
+            }
+            if let WallPattern::Bricks { w, h } = s.pattern {
+                let (w, h) = (w as i32, h as i32);
+                // Courses count down from the floor, so the bottom one is whole.
+                let course = (up - 1).div_euclid(h);
+                let in_course = (up - 1).rem_euclid(h);
+                let stagger = if course % 2 == 0 { 0 } else { w / 2 };
+                if in_course == h - 1 || (x + stagger).rem_euclid(w) == 0 {
+                    c = s.line;
+                } else {
+                    // A little variation brick to brick.
+                    let brick = (x + stagger).div_euclid(w) * 31 + course * 17;
+                    let k = [1.0, 0.96, 1.03, 0.98, 0.94][brick.rem_euclid(5) as usize];
+                    c = shade(s.wall, k);
+                }
             }
         }
         // Side walls are a touch darker than the back wall: they face away

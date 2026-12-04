@@ -41,6 +41,7 @@ mod petcard;
 mod shop;
 mod talksim;
 mod tools;
+mod tower;
 mod unlock;
 mod virtualpet;
 
@@ -92,6 +93,7 @@ fn main() {
         shop::ShopPlugin,
         petcard::PetCardPlugin,
     ))
+    .add_plugins(tower::TowerPlugin)
     .insert_resource(ClearColor(Color::srgb(0.9, 0.9, 0.9)))
     .insert_resource(Cursor {
         carrying: None,
@@ -103,7 +105,9 @@ fn main() {
         FixedUpdate,
         // seek_food sets destinations; movement consumes them; pet_behavior then
         // acts on where pets ended up (eating/running) and animate_walk reflects it.
-        (seek_food, seek_treadmill, sprite_movement, pet_behavior, animate_walk, tick_animations).chain(),
+        (seek_food, seek_treadmill, sprite_movement, pet_behavior, animate_walk, tick_animations)
+            .chain()
+            .after(tower::TowerSet),
     )
     .add_observer(testevent)
     .add_observer(carry_on_press);
@@ -120,7 +124,95 @@ fn main() {
 
 /// Scripted scenarios for visual verification, e.g. `VP_SCENARIO=rooms`.
 fn scenario(name: &str) -> Vec<Action> {
+    let floor = tower::floor_room;
     match name {
+        // The West Hall and its tower; Pochi goes in, fights her way up a
+        // floor, falls and wakes up at home. Then a look at a higher floor.
+        // Every kind of enemy, on floor 22.
+        "tower22" => vec![
+            Action::WaitReady,
+            Action::Wait(40),
+            Action::UnlockAll,
+            Action::OpenFloors(22),
+            Action::Focus(floor(22)),
+            Action::Wait(60),
+            Action::Shot("12_floor22"),
+            Action::Exit,
+        ],
+        "tower" => vec![
+            Action::WaitReady,
+            Action::Wait(40),
+            Action::UnlockAll,
+            Action::Focus(tower::ROOM_HALL2),
+            Action::Wait(60),
+            Action::Shot("01_west_hall"),
+            Action::Overview(true),
+            Action::Wait(60),
+            Action::Shot("02_overview"),
+            Action::Overview(false),
+            Action::Focus(floor(1)),
+            Action::Wait(40),
+            Action::Shot("03_floor1_waiting"),
+            Action::Focus(ROOM_HOME),
+            Action::Wait(30),
+            Action::CursorToPet("Pochi", Vec2::new(0.0, 20.0)),
+            Action::Wait(2),
+            Action::Click,
+            Action::Wait(4),
+            Action::PetLevel("Pochi", 2),
+            Action::Focus(tower::ROOM_HALL2),
+            Action::Wait(40),
+            Action::CursorToDoor(tower::ROOM_HALL2, floor(1)),
+            Action::Wait(4),
+            Action::Shot("04_send_in_tooltip"),
+            Action::Click,
+            Action::Wait(40),
+            Action::Shot("05_floor1_entered"),
+            Action::Wait(150),
+            Action::Shot("06_fighting"),
+            Action::Wait(500),
+            Action::Shot("07_later"),
+            Action::Focus(tower::ROOM_HALL2),
+            Action::Wait(40),
+            Action::CursorToDoor(tower::ROOM_HALL2, floor(1)),
+            Action::Wait(4),
+            Action::Shot("08_entrance_locked"),
+            Action::Click,
+            Action::Wait(40),
+            Action::Shot("09_watching"),
+            Action::PetHealth("Pochi", 0.0),
+            Action::Wait(12),
+            Action::Shot("10_fell"),
+            Action::Wait(200),
+            Action::Focus(ROOM_HOME),
+            Action::Wait(10),
+            Action::Shot("11_home_again"),
+            // Higher up: the floors open to 14 and Pochi goes in again,
+            // levelled, to climb there.
+            Action::OpenFloors(14),
+            Action::Focus(ROOM_HOME),
+            Action::Wait(20),
+            Action::CursorToPet("Pochi", Vec2::new(0.0, 20.0)),
+            Action::Wait(2),
+            Action::Click,
+            Action::Wait(4),
+            Action::PetLevel("Pochi", 30),
+            Action::Focus(tower::ROOM_HALL2),
+            Action::Wait(30),
+            Action::CursorToDoor(tower::ROOM_HALL2, floor(1)),
+            Action::Wait(2),
+            Action::Click,
+            Action::Wait(60),
+            Action::Shot("13_climbing"),
+            Action::Wait(300),
+            Action::Shot("14_floor14_fight"),
+            Action::Save,
+            Action::Wait(4),
+            Action::Load,
+            Action::Wait(60),
+            Action::Shot("15_reloaded"),
+            Action::Exit,
+        ],
         // The house: start room, the overview, then up into the hallway
         // (unlocked with gifted gold), saved and reloaded.
         "rooms" => vec![
@@ -612,6 +704,8 @@ fn world_rooms() -> Vec<RoomDef> {
         description,
         price,
         starts_unlocked: false,
+        unlocked_with: None,
+        earned: false,
         art: RoomArt::Generated(shape),
         populate: None,
         decorate: None,
@@ -623,6 +717,8 @@ fn world_rooms() -> Vec<RoomDef> {
             description: "Home sweet home, with the fish tank.",
             price: 0,
             starts_unlocked: true,
+            unlocked_with: None,
+            earned: false,
             art: RoomArt::Painted { background: "bg/room1.png", collision: "bg/room1_collision.png" },
             populate: Some(populate_home),
             decorate: None,
@@ -651,20 +747,25 @@ fn world_rooms() -> Vec<RoomDef> {
             description: "Fresh air, sunshine and Mochi.",
             price: 500,
             starts_unlocked: false,
+            unlocked_with: None,
+            earned: false,
             art: RoomArt::Painted { background: "bg/outside.png", collision: "bg/outside_collision.png" },
             populate: Some(populate_outside),
             decorate: None,
         },
     ]
+    .into_iter()
+    .chain(tower::tower_rooms())
+    .collect()
 }
 
 /// Authored door links. The layout puts each pair of linked rooms side by
 /// side the way their doors face: the gym to the left of the start room, the
-/// shop to its right, the
-/// hallway above it with three rooms along its top, and the outside past the
-/// hallway's right end.
+/// shop to its right, the hallway above it with three rooms along its top,
+/// the outside past the hallway's right end, and the West Hall past its left
+/// end, with the tower's floors stacked over it and the trash beyond.
 fn world_links() -> Vec<DoorLink> {
-    let (gym, hall) = (gym_shape(), hall_shape());
+    let (gym, hall, hall2) = (gym_shape(), hall_shape(), tower::hall2_shape());
     let link = |a, a_anchor, a_wall, b, b_anchor, b_wall| DoorLink { a, a_anchor, a_wall, b, b_anchor, b_wall };
     let mut links = vec![
         link(ROOM_HOME, HOME_LEFT_DOOR, Wall::Left, ROOM_GYM, gym.right_door(), Wall::Right),
@@ -672,8 +773,11 @@ fn world_links() -> Vec<DoorLink> {
         // The start room sits under the hallway's right half, beside the gym.
         link(ROOM_HOME, HOME_BACK_DOOR, Wall::Back, ROOM_HALL, hall.front_door(60.0), Wall::Front),
         link(ROOM_HALL, hall.right_door(), Wall::Right, ROOM_OUTSIDE, OUTSIDE_LEFT_DOOR, Wall::Left),
-        link(ROOM_HALL, hall.left_door(), Wall::Left, ROOM_TRASH, trash_shape().right_door(), Wall::Right),
+        // The West Hall, with the tower, between the hallway and the trash.
+        link(ROOM_HALL, hall.left_door(), Wall::Left, tower::ROOM_HALL2, hall2.right_door(), Wall::Right),
+        link(tower::ROOM_HALL2, hall2.left_door(), Wall::Left, ROOM_TRASH, trash_shape().right_door(), Wall::Right),
     ];
+    links.extend(tower::tower_links());
     // The three rooms upstairs stand side by side along the hallway, each
     // over its door.
     let upstairs = [(ROOM_NOOK, nook_shape()), (ROOM_DEN, den_shape()), (ROOM_PARLOUR, parlour_shape())];

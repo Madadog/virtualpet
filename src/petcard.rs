@@ -1,5 +1,5 @@
-//! Stat cards: a little panel above a pet's head with its name and its health,
-//! energy and happiness bars. One follows the pet under the cursor, another
+//! Stat cards: a little panel above a pet's head with its name, level and its
+//! health, energy, happiness and XP bars. One follows the pet under the cursor, another
 //! the selected pet while it's in the focused room.
 
 use bevy::picking::hover::Hovered;
@@ -7,7 +7,7 @@ use bevy::prelude::*;
 
 use crate::room::{RoomId, Rooms};
 use crate::rts::RtsController;
-use crate::virtualpet::{STAT_MAX, VirtualPet};
+use crate::virtualpet::{STAT_MAX, VirtualPet, xp_to_next};
 
 const CARD_BG: Color = Color::srgba(0.16, 0.12, 0.08, 0.88);
 const CARD_BORDER: Color = Color::srgb(0.55, 0.42, 0.2);
@@ -33,16 +33,19 @@ enum Stat {
     Health,
     Energy,
     Happiness,
+    /// XP toward the next level.
+    Xp,
 }
 
 impl Stat {
-    const ALL: [Stat; 3] = [Stat::Health, Stat::Energy, Stat::Happiness];
+    const ALL: [Stat; 4] = [Stat::Health, Stat::Energy, Stat::Happiness, Stat::Xp];
 
     fn icon(self) -> &'static str {
         match self {
             Stat::Health => "♥",
             Stat::Energy => "⚡",
             Stat::Happiness => "☺",
+            Stat::Xp => "★",
         }
     }
 
@@ -51,6 +54,16 @@ impl Stat {
             Stat::Health => Color::srgb_u8(230, 70, 70),
             Stat::Energy => Color::srgb_u8(250, 200, 60),
             Stat::Happiness => Color::srgb_u8(240, 120, 180),
+            Stat::Xp => Color::srgb_u8(120, 180, 255),
+        }
+    }
+
+    fn max(self, pet: &VirtualPet) -> f32 {
+        match self {
+            Stat::Health => pet.max_health(),
+            Stat::Energy => pet.max_energy(),
+            Stat::Happiness => STAT_MAX,
+            Stat::Xp => xp_to_next(pet.level) as f32,
         }
     }
 
@@ -59,6 +72,7 @@ impl Stat {
             Stat::Health => pet.health,
             Stat::Energy => pet.energy,
             Stat::Happiness => pet.happiness,
+            Stat::Xp => pet.xp as f32,
         }
     }
 }
@@ -133,7 +147,7 @@ fn setup_cards(mut commands: Commands, assets: Res<AssetServer>) {
                         Text::default(),
                         font.clone(),
                         TextColor(TEXT),
-                        Node { width: Val::Px(28.0), justify_content: JustifyContent::End, ..default() },
+                        Node { width: Val::Px(36.0), justify_content: JustifyContent::End, ..default() },
                         Pickable::IGNORE,
                         StatValue(stat),
                     ),
@@ -192,18 +206,19 @@ fn update_cards(
 
         for child in children.iter_descendants(card_entity) {
             if let Ok(mut text) = names.get_mut(child) {
-                if text.0 != pet.name {
-                    text.0.clone_from(&pet.name);
+                let want = format!("{} · Lv {}", pet.name, pet.level);
+                if text.0 != want {
+                    text.0 = want;
                 }
             }
             if let Ok((fill, mut fill_node)) = fills.get_mut(child) {
-                let pct = (fill.0.of(pet) / STAT_MAX * 100.0).clamp(0.0, 100.0);
+                let pct = (fill.0.of(pet) / fill.0.max(pet) * 100.0).clamp(0.0, 100.0);
                 if fill_node.width != Val::Percent(pct) {
                     fill_node.width = Val::Percent(pct);
                 }
             }
             if let Ok((value, mut text)) = values.get_mut(child) {
-                let want = format!("{:.0}", value.0.of(pet).clamp(0.0, STAT_MAX));
+                let want = format!("{:.0}", value.0.of(pet).clamp(0.0, value.0.max(pet)));
                 if text.0 != want {
                     text.0 = want;
                 }

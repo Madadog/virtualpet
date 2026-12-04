@@ -237,7 +237,13 @@ pub fn seek_treadmill(
         .map(|(e, tf, room, _, _, nav)| (e, tf.translation.truncate(), *room, nav.0))
         .collect();
     for (entity, tf, room, pet, activity, mut nav) in &mut pets {
-        if nav.0.is_some() || *activity != PetActivity::Idle || pet.energy < RESTED || !pet.can_run() {
+        // Pets in the tower have fighting to do.
+        if nav.0.is_some()
+            || *activity != PetActivity::Idle
+            || pet.energy < RESTED
+            || !pet.can_run()
+            || crate::tower::floor_of(*room).is_some()
+        {
             continue;
         }
         let pos = tf.translation.truncate();

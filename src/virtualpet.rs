@@ -8,11 +8,23 @@
 //!   while it is well fed. A pet in poor health won't run either.
 //! - **Happiness** fades slowly, faster while running or tired, grows while a
 //!   well-fed, healthy pet rests, and gets a boost from every bite of food.
+//!
+//! Fighting in the tower earns **XP**; enough of it raises the pet's
+//! **level**, which raises its damage and the most health and energy it can
+//! have ([`VirtualPet::max_health`], [`VirtualPet::max_energy`]). Happiness
+//! always runs to [`STAT_MAX`].
 
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 
 pub const STAT_MAX: f32 = 100.0;
+
+/// Max health and energy gained per level past the first.
+const HEALTH_PER_LEVEL: f32 = 12.0;
+const ENERGY_PER_LEVEL: f32 = 6.0;
+/// A level-1 pet's damage per hit, and how much more each level deals.
+const BASE_DAMAGE: f32 = 6.0;
+const DAMAGE_GROWTH: f32 = 1.12;
 
 /// Energy lost per second just by being awake, and extra per second running.
 const ENERGY_DRAIN: f32 = 0.25;
@@ -81,15 +93,72 @@ pub struct VirtualPet {
     pub happiness: f32,
     #[serde(default)]
     pub look: PetLook,
+    #[serde(default = "first_level")]
+    pub level: u32,
+    /// XP toward the next level.
+    #[serde(default)]
+    pub xp: u32,
 }
 
 fn full() -> f32 {
     STAT_MAX
 }
 
+fn first_level() -> u32 {
+    1
+}
+
+/// XP needed to go from `level` to the next.
+pub fn xp_to_next(level: u32) -> u32 {
+    (10.0 * (level as f32).powf(1.6)).round() as u32
+}
+
 impl VirtualPet {
     pub fn new(name: impl Into<String>, look: PetLook) -> Self {
-        VirtualPet { name: name.into(), age: 0.0, health: STAT_MAX, energy: 80.0, happiness: 70.0, look }
+        VirtualPet {
+            name: name.into(),
+            age: 0.0,
+            health: STAT_MAX,
+            energy: 80.0,
+            happiness: 70.0,
+            look,
+            level: 1,
+            xp: 0,
+        }
+    }
+
+    pub fn max_health(&self) -> f32 {
+        STAT_MAX + HEALTH_PER_LEVEL * self.level.saturating_sub(1) as f32
+    }
+
+    pub fn max_energy(&self) -> f32 {
+        STAT_MAX + ENERGY_PER_LEVEL * self.level.saturating_sub(1) as f32
+    }
+
+    /// Damage per hit in a fight.
+    pub fn damage(&self) -> f32 {
+        BASE_DAMAGE * DAMAGE_GROWTH.powi(self.level.saturating_sub(1) as i32)
+    }
+
+    /// What a hit does: [`Self::damage`], or half that with no energy left.
+    pub fn attack(&self) -> f32 {
+        if self.energy > 0.0 { self.damage() } else { self.damage() * 0.5 }
+    }
+
+    /// Adds `xp`, levelling up as often as it covers. A level-up also adds
+    /// the health and energy it raises the maximums by. Returns the levels
+    /// gained.
+    pub fn gain_xp(&mut self, xp: u32) -> u32 {
+        self.xp += xp;
+        let mut gained = 0;
+        while self.xp >= xp_to_next(self.level) {
+            self.xp -= xp_to_next(self.level);
+            self.level += 1;
+            gained += 1;
+            self.health = (self.health + HEALTH_PER_LEVEL).min(self.max_health());
+            self.energy = (self.energy + ENERGY_PER_LEVEL).min(self.max_energy());
+        }
+        gained
     }
 
     /// Whether it has the energy and health to run on a treadmill.
@@ -99,12 +168,12 @@ impl VirtualPet {
 
     /// Food units it could eat before it's full.
     pub fn appetite(&self) -> f32 {
-        (STAT_MAX - self.energy).max(0.0) / ENERGY_PER_FOOD
+        (self.max_energy() - self.energy).max(0.0) / ENERGY_PER_FOOD
     }
 
     /// Eats `units` of food.
     pub fn eat(&mut self, units: f32) {
-        self.energy = (self.energy + units * ENERGY_PER_FOOD).min(STAT_MAX);
+        self.energy = (self.energy + units * ENERGY_PER_FOOD).min(self.max_energy());
         self.happiness = (self.happiness + units * HAPPY_PER_FOOD).min(STAT_MAX);
     }
 
@@ -119,7 +188,7 @@ impl VirtualPet {
         } else if self.energy > WELL_FED {
             self.health += HEALING * dt;
         }
-        self.health = self.health.clamp(0.0, STAT_MAX);
+        self.health = self.health.clamp(0.0, self.max_health());
 
         let mut mood = -HAPPY_FADE;
         if running {
@@ -138,6 +207,14 @@ impl VirtualPet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pet_out_of_energy_hits_half_as_hard() {
+        let mut pet = VirtualPet::new("A", PetLook::Girl);
+        assert_eq!(pet.attack(), pet.damage());
+        pet.energy = 0.0;
+        assert_eq!(pet.attack(), pet.damage() * 0.5);
+    }
 
     #[test]
     fn running_tires_a_pet_faster_than_resting() {
@@ -203,5 +280,37 @@ mod tests {
         let pet: VirtualPet = ron::from_str(old).unwrap();
         assert_eq!(pet.energy, STAT_MAX);
         assert_eq!(pet.look, PetLook::Girl);
+        assert_eq!((pet.level, pet.xp), (1, 0));
+    }
+
+    #[test]
+    fn levels_raise_damage_and_the_maximums() {
+        let mut pet = VirtualPet::new("A", PetLook::Girl);
+        assert_eq!((pet.level, pet.max_health(), pet.max_energy()), (1, STAT_MAX, STAT_MAX));
+        let hit = pet.damage();
+        assert_eq!(pet.gain_xp(xp_to_next(1) - 1), 0);
+        assert_eq!(pet.gain_xp(1), 1);
+        assert_eq!(pet.level, 2);
+        assert_eq!(pet.xp, 0);
+        assert!(pet.damage() > hit);
+        assert!(pet.max_health() > STAT_MAX && pet.max_energy() > STAT_MAX);
+        assert_eq!(pet.health, pet.max_health(), "a full pet stays full");
+        // A big haul covers several levels, and the leftover carries over.
+        let gained = pet.gain_xp(xp_to_next(2) + xp_to_next(3) + 3);
+        assert_eq!((gained, pet.level, pet.xp), (2, 4, 3));
+        // More levels cost more.
+        assert!(xp_to_next(10) > xp_to_next(9));
+    }
+
+    #[test]
+    fn levelled_pets_eat_and_heal_to_their_higher_maximums() {
+        let mut pet = VirtualPet::new("A", PetLook::Girl);
+        pet.level = 5;
+        pet.energy = 0.0;
+        pet.eat(100.0);
+        assert_eq!(pet.energy, pet.max_energy());
+        pet.health = STAT_MAX;
+        pet.tick(60.0, false);
+        assert!(pet.health > STAT_MAX);
     }
 }

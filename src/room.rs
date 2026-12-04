@@ -193,6 +193,12 @@ pub struct RoomDef {
     pub price: u32,
     /// Open in a new game, without paying.
     pub starts_unlocked: bool,
+    /// Opens (free) whenever this other room does, and can't be bought on its
+    /// own.
+    pub unlocked_with: Option<RoomId>,
+    /// Can't be bought: the game opens it (a tower floor, once the floor
+    /// below is cleared).
+    pub earned: bool,
     pub art: RoomArt,
     /// The room's starting pets and items. Runs for a new game only; after
     /// that they come from the save.
@@ -227,6 +233,13 @@ impl WorldDefs {
     }
 }
 
+impl RoomDef {
+    /// Whether its door sells it for its price.
+    pub fn for_sale(&self) -> bool {
+        self.unlocked_with.is_none() && !self.earned
+    }
+}
+
 /// Spawns the room entities (background, dim overlay, padlock, fixtures) and
 /// their door children from the authoring data, registering each in the
 /// returned [`Rooms`]. Generated rooms have their art drawn into `images`. Does
@@ -239,12 +252,21 @@ pub fn spawn_rooms(
     links: &[DoorLink],
 ) -> Rooms {
     let mut rooms = Rooms::default();
+    // Rooms of the same shape (the tower's floors) share their art.
+    let mut drawn: Vec<(crate::roomgen::RoomShape, Handle<Image>, Handle<Image>)> = Vec::new();
     for (i, def) in defs.iter().enumerate() {
         // Seed centres spread along x until the solver places them.
         let seed = Vec2::new(i as f32 * 400.0, 0.0);
         let (background, collision) = match &def.art {
             RoomArt::Painted { background, collision } => (assets.load(*background), assets.load(*collision)),
-            RoomArt::Generated(shape) => (images.add(shape.background()), images.add(shape.collision())),
+            RoomArt::Generated(shape) => match drawn.iter().find(|(s, ..)| s == shape) {
+                Some((_, bg, col)) => (bg.clone(), col.clone()),
+                None => {
+                    let (bg, col) = (images.add(shape.background()), images.add(shape.collision()));
+                    drawn.push((*shape, bg.clone(), col.clone()));
+                    (bg, col)
+                }
+            },
         };
         let room = commands
             .spawn((
