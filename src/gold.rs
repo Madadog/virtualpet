@@ -670,7 +670,7 @@ fn update_readouts(
 }
 
 /// 3x5 pixel digits, one row per string, `#` lit.
-const DIGITS: [[&str; 5]; 10] = [
+pub(crate) const DIGITS: [[&str; 5]; 10] = [
     ["###", "#.#", "#.#", "#.#", "###"],
     [".#.", "##.", ".#.", ".#.", "###"],
     ["###", "..#", "###", "#..", "###"],
@@ -683,7 +683,7 @@ const DIGITS: [[&str; 5]; 10] = [
     ["###", "#.#", "###", "..#", "###"],
 ];
 /// The coin icon: `o` rim, `#` face, `*` glint.
-const COIN_GLYPH: [&str; 5] = [".ooo.", "o*##o", "o###o", "o###o", ".ooo."];
+pub(crate) const COIN_GLYPH: [&str; 5] = [".ooo.", "o*##o", "o###o", "o###o", ".ooo."];
 
 /// The readout art: a framed dark screen with a coin and `value` in amber
 /// digits over the faint unlit "8"s of a segment display.

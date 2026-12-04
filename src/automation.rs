@@ -24,7 +24,8 @@ use crate::CarriableKind;
 use crate::gold::Gold;
 use crate::room::{CameraController, Door, Room, RoomId, Rooms, WorldDefs, focus_room};
 use crate::save::{LoadRequest, SaveRequest};
-use crate::tools::{Tool, ToolButton};
+use crate::inventory::{Grip, Inventory, Slot};
+use crate::shop::ShopSpot;
 use crate::unlock::UnlockedRooms;
 use crate::virtualpet::VirtualPet;
 
@@ -94,10 +95,15 @@ pub enum Action {
     /// Put the mouse cursor over the named pet, offset (world units) from its
     /// feet.
     CursorToPet(&'static str, Vec2),
-    /// Put the mouse cursor on a tool's button in the tool menu.
-    CursorToTool(Tool),
-    /// Take a tool in hand without the menu.
-    SetTool(Tool),
+    /// Put the mouse cursor on an inventory slot (0-7 the hotbar, then the
+    /// bag row by row).
+    CursorToSlot(usize),
+    /// Put the mouse cursor on the inventory's grip bar.
+    CursorToGrip,
+    /// Take an inventory slot in hand without the mouse.
+    SelectSlot(usize),
+    /// Put the mouse cursor on one of the shop's spots.
+    CursorToShopSpot(usize),
     /// Open every room.
     UnlockAll,
     /// Press the left mouse button.
@@ -145,13 +151,14 @@ fn run_scenario(
     room_q: Query<&Room>,
     doors: Query<(&Door, &RoomId, &GlobalTransform)>,
     mut cam: Query<&mut CameraController>,
-    mut gold: ResMut<Gold>,
     mut exit: MessageWriter<AppExit>,
     mut windows: Query<(Entity, &mut Window)>,
     camera: Query<(&Camera, &GlobalTransform)>,
     items: Query<(&CarriableKind, &RoomId, &GlobalTransform)>,
     pets: Query<(&VirtualPet, &GlobalTransform)>,
-    buttons: Query<(&ToolButton, &UiGlobalTransform, &ComputedNode)>,
+    slots: Query<(&Slot, &UiGlobalTransform, &ComputedNode)>,
+    grip: Query<(&UiGlobalTransform, &ComputedNode), With<Grip>>,
+    spots: Query<(&ShopSpot, &GlobalTransform)>,
     mut world: ScenarioWorld,
     mut input: MouseWriters,
 ) {
@@ -191,7 +198,7 @@ fn run_scenario(
             true
         }
         Action::GiveGold(amount) => {
-            gold.0 = amount;
+            world.gold.0 = amount;
             true
         }
         Action::CursorToDoor(room, to) => {
@@ -247,15 +254,28 @@ fn run_scenario(
             }
             true
         }
-        Action::CursorToTool(tool) => {
-            match buttons.iter().find(|(b, ..)| b.0 == tool) {
+        Action::CursorToSlot(i) => {
+            match slots.iter().find(|(s, ..)| s.0 == i) {
                 Some((_, tf, node)) => set_cursor(tf.translation * node.inverse_scale_factor(), &mut windows, &mut input),
-                None => warn!("scenario: no button for {tool:?}"),
+                None => warn!("scenario: no slot {i}"),
             }
             true
         }
-        Action::SetTool(tool) => {
-            *world.tool = tool;
+        Action::CursorToGrip => {
+            if let Ok((tf, node)) = grip.single() {
+                set_cursor(tf.translation * node.inverse_scale_factor(), &mut windows, &mut input);
+            }
+            true
+        }
+        Action::SelectSlot(i) => {
+            world.inventory.selected = i;
+            true
+        }
+        Action::CursorToShopSpot(i) => {
+            match spots.iter().find(|(s, _)| s.index == i) {
+                Some((_, tf)) => move_cursor(tf.translation().truncate(), &mut windows, &camera, &mut input),
+                None => warn!("scenario: no shop spot {i}"),
+            }
             true
         }
         Action::UnlockAll => {
@@ -304,7 +324,8 @@ fn run_scenario(
 /// Game state the scenario steps can change directly.
 #[derive(bevy::ecs::system::SystemParam)]
 struct ScenarioWorld<'w> {
-    tool: ResMut<'w, Tool>,
+    inventory: ResMut<'w, Inventory>,
+    gold: ResMut<'w, Gold>,
     unlocked: ResMut<'w, UnlockedRooms>,
     defs: Res<'w, WorldDefs>,
 }

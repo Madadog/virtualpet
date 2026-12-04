@@ -20,7 +20,8 @@ use crate::gold::{GoldPlugin, READOUT_SIZE, gold_readout};
 use crate::outline::OutlinePlugin;
 use crate::save::SavePlugin;
 use crate::unlock::{UnlockPlugin, UnlockedRooms};
-use crate::tools::{Tool, ToolPlugin};
+use crate::inventory::{HOTBAR, InventoryPlugin, Tool};
+use crate::tools::ToolPlugin;
 use crate::virtualpet::{PetLook, VirtualPet};
 
 mod animation;
@@ -35,7 +36,9 @@ mod roomgen;
 mod rts;
 mod save;
 mod stage;
+mod inventory;
 mod petcard;
+mod shop;
 mod talksim;
 mod tools;
 mod unlock;
@@ -52,6 +55,7 @@ const ROOM_DEN: RoomId = RoomId(5);
 const ROOM_PARLOUR: RoomId = RoomId(6);
 /// Where everything the player throws away ends up.
 pub(crate) const ROOM_TRASH: RoomId = RoomId(7);
+const ROOM_SHOP: RoomId = RoomId(8);
 
 /// Where the home's fish tank stands (room-local, base of the tank). It used to
 /// be painted into the background; save migration also uses this spot.
@@ -83,7 +87,9 @@ fn main() {
         OutlinePlugin,
         FishPlugin,
         UnlockPlugin,
+        InventoryPlugin,
         ToolPlugin,
+        shop::ShopPlugin,
         petcard::PetCardPlugin,
     ))
     .insert_resource(ClearColor(Color::srgb(0.9, 0.9, 0.9)))
@@ -183,8 +189,10 @@ fn scenario(name: &str) -> Vec<Action> {
         // from the Trash room, for good.
         "tools" => vec![
             Action::WaitReady,
-            Action::Wait(30),
-            Action::CursorToTool(Tool::Food),
+            // Long enough for the inventory to be laid out.
+            Action::Wait(60),
+            Action::CursorToSlot(1),
+            Action::Wait(2),
             Action::Click,
             Action::CursorTo(ROOM_HOME, Vec2::new(-10.0, -80.0)),
             Action::Wait(4),
@@ -192,7 +200,8 @@ fn scenario(name: &str) -> Vec<Action> {
             Action::Click,
             Action::Wait(10),
             Action::Shot("81_plate_placed"),
-            Action::CursorToTool(Tool::Trash),
+            Action::CursorToSlot(2),
+            Action::Wait(2),
             Action::Click,
             Action::CursorTo(ROOM_HOME, Vec2::new(-10.0, -78.0)),
             Action::Wait(2),
@@ -211,12 +220,99 @@ fn scenario(name: &str) -> Vec<Action> {
             Action::Click,
             Action::Wait(8),
             Action::Shot("84_gone_for_good"),
-            Action::SetTool(Tool::Hand),
+            Action::SelectSlot(0),
             Action::Save,
             Action::Wait(10),
             Action::Load,
             Action::Wait(60),
             Action::Shot("85_trash_loaded"),
+            Action::Wait(5),
+            Action::Exit,
+        ],
+        // The inventory: the grip under the hotbar lifts it to show the bag;
+        // food is dragged into the bag, the trash swapped with the hand, a
+        // click takes a bag slot in hand, and the panel drops again once the
+        // cursor leaves it.
+        "inventory" => vec![
+            Action::WaitReady,
+            Action::Wait(40),
+            Action::CursorToSlot(1),
+            Action::Wait(10),
+            Action::Shot("a0_hotbar"),
+            Action::CursorToGrip,
+            Action::Wait(40),
+            Action::Shot("a1_lifted"),
+            Action::CursorToSlot(1),
+            Action::Wait(2),
+            Action::MouseDown,
+            Action::Wait(2),
+            Action::CursorToSlot(HOTBAR + 4),
+            Action::Wait(3),
+            Action::Shot("a2_dragging"),
+            Action::MouseUp,
+            Action::Wait(3),
+            Action::CursorToSlot(2),
+            Action::Wait(2),
+            Action::MouseDown,
+            Action::Wait(2),
+            Action::CursorToSlot(0),
+            Action::Wait(3),
+            Action::MouseUp,
+            Action::Wait(3),
+            Action::Shot("a3_rearranged"),
+            Action::CursorToSlot(HOTBAR + 4),
+            Action::Wait(2),
+            Action::Click,
+            Action::Wait(2),
+            Action::CursorTo(ROOM_HOME, Vec2::new(40.0, 40.0)),
+            Action::Wait(40),
+            Action::Shot("a4_closed_food_in_hand"),
+            Action::Wait(5),
+            Action::Exit,
+        ],
+        // The shop: open its door for 1 gold, buy food and a treadmill, get
+        // refused another treadmill, put the bought one down; the inventory
+        // survives a save and load.
+        "shop" => vec![
+            Action::WaitReady,
+            Action::Wait(20),
+            Action::GiveGold(120.0),
+            Action::CursorToDoor(ROOM_HOME, ROOM_SHOP),
+            Action::Wait(3),
+            Action::Shot("b0_shop_door"),
+            Action::Click,
+            Action::Wait(50),
+            Action::CursorToShopSpot(0),
+            Action::Wait(4),
+            Action::Shot("b1_shop_food_tip"),
+            Action::Click,
+            Action::Wait(4),
+            Action::CursorToShopSpot(1),
+            Action::Wait(2),
+            Action::Click,
+            Action::Wait(4),
+            Action::Shot("b2_bought"),
+            Action::Click,
+            Action::Wait(3),
+            Action::Shot("b3_refused"),
+            Action::SelectSlot(3),
+            Action::CursorTo(ROOM_SHOP, Vec2::new(30.0, -50.0)),
+            Action::Wait(4),
+            Action::Shot("b4_treadmill_in_hand"),
+            Action::Click,
+            Action::Wait(10),
+            Action::Shot("b5_treadmill_placed"),
+            Action::Save,
+            Action::Wait(10),
+            Action::Load,
+            Action::Wait(60),
+            Action::CursorToSlot(0),
+            Action::Wait(40),
+            Action::Shot("b6_loaded"),
+            Action::CursorToScreen(Vec2::new(320.0, 200.0)),
+            Action::Overview(true),
+            Action::Wait(60),
+            Action::Shot("b7_overview"),
             Action::Wait(5),
             Action::Exit,
         ],
@@ -458,6 +554,8 @@ impl Hitbox {
 /// even-sized rooms and vice versa).
 const HOME_LEFT_DOOR: Vec2 = Vec2::new(-102.5, -29.0);
 const HOME_BACK_DOOR: Vec2 = Vec2::new(-53.5, -8.0);
+/// The mirror image of the left door, in the right wall.
+const HOME_RIGHT_DOOR: Vec2 = Vec2::new(-HOME_LEFT_DOOR.x, HOME_LEFT_DOOR.y);
 /// The outside's door, in its left wall.
 const OUTSIDE_LEFT_DOOR: Vec2 = Vec2::new(-91.0, -33.5);
 
@@ -544,6 +642,10 @@ fn world_rooms() -> Vec<RoomDef> {
             ..generated(ROOM_TRASH, "Trash", "Everything you throw away ends up here.", 0, trash_shape())
         },
         RoomDef {
+            decorate: Some(shop::decorate_shop),
+            ..generated(ROOM_SHOP, "Shop", "Food and treadmills, for gold.", 1, shop::shop_shape())
+        },
+        RoomDef {
             id: ROOM_OUTSIDE,
             name: "Outside",
             description: "Fresh air, sunshine and Mochi.",
@@ -558,6 +660,7 @@ fn world_rooms() -> Vec<RoomDef> {
 
 /// Authored door links. The layout puts each pair of linked rooms side by
 /// side the way their doors face: the gym to the left of the start room, the
+/// shop to its right, the
 /// hallway above it with three rooms along its top, and the outside past the
 /// hallway's right end.
 fn world_links() -> Vec<DoorLink> {
@@ -565,6 +668,7 @@ fn world_links() -> Vec<DoorLink> {
     let link = |a, a_anchor, a_wall, b, b_anchor, b_wall| DoorLink { a, a_anchor, a_wall, b, b_anchor, b_wall };
     let mut links = vec![
         link(ROOM_HOME, HOME_LEFT_DOOR, Wall::Left, ROOM_GYM, gym.right_door(), Wall::Right),
+        link(ROOM_HOME, HOME_RIGHT_DOOR, Wall::Right, ROOM_SHOP, shop::shop_shape().left_door(), Wall::Left),
         // The start room sits under the hallway's right half, beside the gym.
         link(ROOM_HOME, HOME_BACK_DOOR, Wall::Back, ROOM_HALL, hall.front_door(60.0), Wall::Front),
         link(ROOM_HALL, hall.right_door(), Wall::Right, ROOM_OUTSIDE, OUTSIDE_LEFT_DOOR, Wall::Left),
@@ -1023,7 +1127,7 @@ fn carry_on_press(
     // the hand picks things up.
     if press.button != PointerButton::Primary
         || cursor.carrying.is_some()
-        || tool.is_some_and(|t| *t != Tool::Hand)
+        || tool.is_some_and(|t| !t.is_hand())
     {
         return;
     }

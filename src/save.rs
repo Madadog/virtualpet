@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::behavior::{PLATE_FOOD, Plate};
 use crate::gold::{Coin, CoinArt, CoinState, Gold, spawn_coin};
+use crate::inventory::Inventory;
 use crate::room::{Room, RoomId, Rooms, WorldDefs, spawn_rooms};
 use crate::unlock::UnlockedRooms;
 use crate::virtualpet::{PetLook, STAT_MAX, VirtualPet};
@@ -36,7 +37,8 @@ const SAVE_PATH: &str = "saves/world.ron";
 /// - 2: rooms are locked until bought; the treadmill moved to the new gym.
 /// - 3: pets have energy instead of hunger and sleep, stats run to 100 instead
 ///   of 10, pets have looks, and there's a dog and a Trash room.
-const SAVE_VERSION: u32 = 3;
+/// - 4: the player's inventory is saved (older saves start with a new game's).
+const SAVE_VERSION: u32 = 4;
 
 /// Version-2 stats ran from 0 to 10.
 const OLD_STAT_SCALE: f32 = 10.0;
@@ -89,6 +91,10 @@ pub struct SaveData {
     /// Coins lying around uncollected. Absent in older saves.
     #[serde(default)]
     pub coins: Vec<CoinSave>,
+    /// The player's slots. Absent in saves from before version 4, which get a
+    /// new game's.
+    #[serde(default)]
+    pub inventory: Option<Inventory>,
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Debug)]
@@ -235,6 +241,7 @@ fn on_save_request(
     rooms: Res<Rooms>,
     gold: Res<Gold>,
     unlocked: Res<UnlockedRooms>,
+    inventory: Res<Inventory>,
     pets: Query<(&RoomId, &Transform, &BaseTint, &VirtualPet)>,
     items: Query<(&RoomId, &Transform, &CarriableKind, Option<&Plate>, Option<&CarriedByCursor>)>,
     coins: Query<(&RoomId, &Coin)>,
@@ -243,6 +250,7 @@ fn on_save_request(
         version: SAVE_VERSION,
         current: rooms.current.0,
         gold: gold.0,
+        inventory: Some(inventory.clone()),
         ..default()
     };
     data.unlocked = unlocked.0.iter().map(|id| id.0).collect();
@@ -331,6 +339,7 @@ fn apply_load(
     pending: Option<Res<PendingLoad>>,
     mut gold: ResMut<Gold>,
     mut unlocked: ResMut<UnlockedRooms>,
+    mut inventory: ResMut<Inventory>,
     mut rooms: ResMut<Rooms>,
     room_q: Query<&Room>,
 ) {
@@ -384,6 +393,8 @@ fn apply_load(
         }
     }
     gold.0 = data.gold;
+    *inventory = data.inventory.clone().unwrap_or_default();
+    inventory.repair();
 
     commands.remove_resource::<PendingLoad>();
     info!("world loaded");
@@ -409,6 +420,7 @@ mod tests {
                 pet: VirtualPet::new("Pochi", PetLook::Bob),
             }],
             coins: vec![CoinSave { room: 0, pos: [-20.0, -60.0], value: 5.0 }],
+            inventory: Some(Inventory::default()),
             items: vec![
                 ItemSave { room: 0, pos: [0.0, -7.0], kind: CarriableKind::Plate, food: 3.5 },
                 ItemSave { room: 0, pos: [40.0, -50.0], kind: CarriableKind::Treadmill, food: 0.0 },
@@ -427,6 +439,7 @@ mod tests {
         assert_eq!(parsed.items[0].food, PLATE_FOOD);
         assert_eq!(parsed.version, 0);
         assert!(parsed.coins.is_empty());
+        assert_eq!(parsed.inventory, None, "old saves get a new game's inventory");
     }
 
     #[test]

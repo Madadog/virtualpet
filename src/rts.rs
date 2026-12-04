@@ -88,10 +88,10 @@ fn select_on_press(
     selectable: Query<(), With<Selectable>>,
     children: Query<&Children>,
     indicators: Query<(), With<SelectionIndicator>>,
-    tool: Option<Res<crate::tools::Tool>>,
+    tool: Option<Res<crate::inventory::Tool>>,
 ) {
     // Selecting is the hand's job; other tools act on what they click.
-    if press.button != PointerButton::Primary || tool.is_some_and(|t| *t != crate::tools::Tool::Hand) {
+    if press.button != PointerButton::Primary || tool.is_some_and(|t| !t.is_hand()) {
         return;
     }
     let target = press.entity;
