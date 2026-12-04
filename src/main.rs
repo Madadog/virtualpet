@@ -5,7 +5,7 @@ use bevy::window::WindowResolution;
 use serde::{Deserialize, Serialize};
 
 use crate::room::{
-    CameraController, DoorLink, RoomDef, RoomId, RoomPlugin, Rooms, WorldDefs, spawn_rooms,
+    CameraController, DoorLink, RoomDef, RoomId, RoomPlugin, Rooms, Wall, WorldDefs, spawn_rooms,
 };
 use crate::rts::{NavigationDestination, RtsController, RtsPlugin, Selectable};
 use crate::automation::{Action, AutomationActive, ScenarioPlugin, ScreenshotPlugin};
@@ -30,6 +30,10 @@ mod virtualpet;
 /// room here can't change an existing one, which keeps saved worlds valid.
 const ROOM_HOME: RoomId = RoomId(0);
 const ROOM_OUTSIDE: RoomId = RoomId(1);
+
+/// Where the home's fish tank stands (room-local, base of the tank). It used to
+/// be painted into the background; save migration also uses this spot.
+pub(crate) const FISH_TANK_POS: Vec2 = Vec2::new(-6.0, -40.5);
 
 fn main() {
     let mut app = App::new();
@@ -58,7 +62,7 @@ fn main() {
     })
     .add_systems(Startup, setup)
     .add_systems(Update, update_pet_visuals)
-    .add_systems(Update, (handle_click, carry_follow_cursor))
+    .add_systems(Update, (handle_click, (carry_follow_cursor, carry_release).chain()))
     .add_systems(
         FixedUpdate,
         // seek_food sets destinations; movement consumes them; pet_behavior then
@@ -105,6 +109,45 @@ fn scenario(name: &str) -> Vec<Action> {
             Action::Wait(15),
             Action::Exit,
         ],
+        // Drag-and-drop: pull the treadmill out from under Tama (she stops
+        // running), hold the fish tank over the wall (tinted; released there it
+        // snaps back), then set the tank down on the floor.
+        "drag" => vec![
+            Action::WaitReady,
+            Action::Wait(40),
+            Action::Shot("20_before_drag"),
+            Action::CursorToItem(CarriableKind::Treadmill, Vec2::new(-10.0, -5.0)),
+            Action::Wait(3),
+            Action::MouseDown,
+            Action::Wait(3),
+            Action::CursorTo(ROOM_HOME, Vec2::new(-90.0, -55.0)),
+            Action::Wait(3),
+            Action::Shot("21_dragging_treadmill"),
+            Action::MouseUp,
+            Action::Wait(10),
+            // Grab the tank by its glass, above Pochi's head.
+            Action::CursorToItem(CarriableKind::FishTank, Vec2::new(10.0, 32.0)),
+            Action::Wait(3),
+            Action::MouseDown,
+            Action::Wait(3),
+            Action::CursorTo(ROOM_HOME, Vec2::new(60.0, 40.0)),
+            Action::Wait(3),
+            Action::Shot("22_tank_over_wall"),
+            Action::MouseUp,
+            Action::Wait(10),
+            Action::Shot("23_tank_snapped_back"),
+            Action::CursorToItem(CarriableKind::FishTank, Vec2::new(10.0, 32.0)),
+            Action::Wait(3),
+            Action::MouseDown,
+            Action::Wait(3),
+            Action::CursorTo(ROOM_HOME, Vec2::new(75.0, -45.0)),
+            Action::Wait(3),
+            Action::MouseUp,
+            Action::Wait(10),
+            Action::Shot("24_tank_moved"),
+            Action::Wait(5),
+            Action::Exit,
+        ],
         _ => vec![
             Action::WaitReady,
             Action::Wait(20),
@@ -121,23 +164,34 @@ pub struct Cursor {
     pub max_weight: usize,
 }
 
-/// Marker for the entity currently held by the cursor. Stores the entity's
-/// original `z` so it can be restored to its layer when dropped.
+/// On the item currently being dragged by the cursor (see [`carry_on_press`]).
 #[derive(Clone, Debug, Component)]
-pub struct CarriedByCursor(pub f32);
+pub struct CarriedByCursor {
+    /// The item's resting `z`, restored when it is set down.
+    pub ground_z: f32,
+    /// Room-local spot it was lifted from. Releasing it somewhere it can't stand
+    /// (a wall, outside the room) puts it back here.
+    pub origin: Vec2,
+    /// Item position minus cursor position at pickup (room-local), so the item
+    /// keeps its grip point instead of jumping its anchor onto the cursor.
+    pub grab_offset: Vec2,
+    /// Sprite colour before pickup. The item is tinted while hovering over a spot
+    /// it can't be dropped on; this restores it.
+    pub color: Color,
+}
 
 #[derive(Clone, Debug, Component)]
 pub struct Carriable {
     pub weight: usize,
 }
 
-/// Identifies a saved object so it can be respawned from a save. Despite the
-/// name, not everything here is liftable — a [`CarriableKind::Treadmill`] is
-/// fixed furniture (see [`spawn_item`]); the enum is the shared save key.
+/// Identifies a saved object so it can be respawned from a save (see
+/// [`spawn_item`]). Every kind can be dragged around by the player.
 #[derive(Clone, Copy, Debug, PartialEq, Component, Serialize, Deserialize)]
 pub enum CarriableKind {
     Plate,
     Treadmill,
+    FishTank,
 }
 
 /// A pet's authored (un-tinted) sprite colour. Hunger temporarily reddens the
@@ -177,15 +231,23 @@ fn world_rooms() -> Vec<RoomDef> {
     ]
 }
 
-/// Authored door links. Anchors are room-local; the solver pulls linked doors
-/// together, so the home's right-wall door ends up next to the outside's
-/// left-wall door.
+/// Authored door links. Anchors are the room-local centre of the door sprite;
+/// the solver pulls linked doors together, so the home's right-wall door ends up
+/// next to the outside's left-wall door.
+///
+/// Placing a door: the slanted side-wall door's bottom edge runs parallel to the
+/// floor's diagonal edge, so pick its centre to sit just above that line. A
+/// back-wall door's bottom sits on the line where the back wall meets the floor
+/// (in `room1.png` that puts its centre at `y = -8.0`). Half-pixel centres keep the art on the room's
+/// pixel grid (odd-sized sprites in even-sized rooms and vice versa).
 fn world_links() -> Vec<DoorLink> {
     vec![DoorLink {
         a: ROOM_HOME,
-        a_anchor: Vec2::new(110.0, -20.0),
+        a_anchor: Vec2::new(102.5, -29.0),
+        a_wall: Wall::Right,
         b: ROOM_OUTSIDE,
-        b_anchor: Vec2::new(-90.0, -20.0),
+        b_anchor: Vec2::new(-91.0, -33.5),
+        b_wall: Wall::Left,
     }]
 }
 
@@ -207,6 +269,7 @@ fn populate_home(commands: &mut Commands, asset_server: &AssetServer, room: Enti
         Color::srgb(1.0, 0.8, 0.6),
     );
     spawn_item(commands, room, asset_server, id, CarriableKind::Plate, Vec2::new(0.0, -70.0), PLATE_FOOD);
+    spawn_item(commands, room, asset_server, id, CarriableKind::FishTank, FISH_TANK_POS, 0.0);
 }
 
 fn populate_outside(commands: &mut Commands, asset_server: &AssetServer, room: Entity, id: RoomId) {
@@ -320,6 +383,7 @@ pub(crate) fn spawn_character(
 }
 
 /// Spawns a carriable item as a child of `room` at a room-local position.
+/// `food` only matters for a plate.
 pub(crate) fn spawn_item(
     commands: &mut Commands,
     room: Entity,
@@ -357,9 +421,9 @@ pub(crate) fn spawn_item(
             ));
         }
         CarriableKind::Treadmill => {
-            // Fixed furniture: no `Carriable`/`Pickable`, so it can't be lifted —
-            // pets run on it for gold (see `behavior::pet_behavior`). Drawn as a
-            // simple base with a lighter belt stripe until it has real art.
+            // Pets standing on it run for gold (see `behavior::pet_behavior`).
+            // Drawn as a simple base with a lighter belt stripe until it has
+            // real art; only the base is pickable, the stripe lets clicks through.
             commands.spawn((
                 Sprite {
                     color: Color::srgb(0.25, 0.25, 0.3),
@@ -367,6 +431,8 @@ pub(crate) fn spawn_item(
                     ..default()
                 },
                 Transform::from_xyz(local_pos.x, local_pos.y, 0.4),
+                Carriable { weight: 3 },
+                Pickable::default(),
                 Treadmill,
                 CarriableKind::Treadmill,
                 room_id,
@@ -379,6 +445,20 @@ pub(crate) fn spawn_item(
                     },
                     Transform::from_xyz(0.0, 2.0, 0.1),
                 )],
+            ));
+        }
+        CarriableKind::FishTank => {
+            // Anchored at its base, so its position is where it stands on the
+            // floor — that's the point checked when it is set down.
+            commands.spawn((
+                Sprite::from_image(asset_server.load("obj/fish_tank.png")),
+                Anchor::BOTTOM_CENTER,
+                Transform::from_xyz(local_pos.x, local_pos.y, 0.45),
+                Carriable { weight: 4 },
+                Pickable::default(),
+                CarriableKind::FishTank,
+                room_id,
+                ChildOf(room),
             ));
         }
     }
@@ -514,8 +594,8 @@ fn textbox(asset_server: &AssetServer) -> impl Bundle + use<> {
     )
 }
 
-/// Height at which a carried item is rendered so it stays above everything else
-/// — which also makes it the topmost pick, so the drop click lands on it.
+/// Height at which a dragged item is rendered so it stays above the room's
+/// contents (but below the dim overlay of other rooms).
 const CARRIED_Z: f32 = 10.0;
 
 /// Converts the current cursor position into a world-space point via the camera.
@@ -548,80 +628,87 @@ fn handle_click(
     }
 }
 
-/// Left-click a [`Carriable`] to lift it; left-click again to drop it. While
-/// held, the item follows the cursor (see [`carry_follow_cursor`]) and renders
-/// on top, so the drop click always lands on the held item rather than on
-/// whatever is beneath it.
+/// Centre (world space) of the room `id`, or the origin if it isn't loaded.
+fn room_center(rooms: &Rooms, room_q: &Query<&room::Room>, id: &RoomId) -> Vec2 {
+    rooms
+        .by_id
+        .get(id)
+        .and_then(|e| room_q.get(*e).ok())
+        .map_or(Vec2::ZERO, |r| r.center)
+}
+
+/// Whether an item at room-local `pos` in room `id` may be set down there: only
+/// on walkable floor. While the collision map is still loading, anywhere goes.
+fn can_drop(
+    pos: Vec2,
+    id: &RoomId,
+    rooms: &Rooms,
+    room_q: &Query<&room::Room>,
+    images: &Assets<Image>,
+) -> bool {
+    rooms
+        .by_id
+        .get(id)
+        .and_then(|e| room_q.get(*e).ok())
+        .and_then(|r| images.get(&r.collision))
+        .is_none_or(|map| is_walkable(pos, map))
+}
+
+/// Tint mixed into a dragged item while it is over a spot it can't be dropped.
+const BLOCKED_TINT: Color = Color::srgb(1.0, 0.3, 0.3);
+
+/// Press the left button on a [`Carriable`] to pick it up; it is dragged while
+/// the button is held ([`carry_follow_cursor`]) and set down on release
+/// ([`carry_release`]).
 fn carry_on_press(
     press: On<Pointer<Press>>,
     mut commands: Commands,
     mut cursor: ResMut<Cursor>,
     rooms: Res<Rooms>,
     room_q: Query<&room::Room>,
-    images: Res<Assets<Image>>,
-    carriables: Query<&Carriable>,
-    room_ids: Query<&RoomId>,
-    carried: Query<&CarriedByCursor>,
-    mut transforms: Query<&mut Transform>,
+    items: Query<(&Carriable, &RoomId, &Transform, &Sprite), Without<CarriedByCursor>>,
 ) {
-    if press.button != PointerButton::Primary {
+    // A single click fires a press for every entity under the pointer (and
+    // their ancestors), so only act when it targets something liftable.
+    if press.button != PointerButton::Primary || cursor.carrying.is_some() {
         return;
     }
     let target = press.event_target();
-
-    // A single click fires a press for every entity under the pointer (the
-    // sprite *and* the window), so — like `select_on_press` — only act when the
-    // press targets something we care about, never on every press.
-
-    // Clicking the held item drops it — but only onto walkable ground.
-    if cursor.carrying == Some(target) {
-        let pos = transforms.get(target).map(|t| t.translation.truncate());
-        let map = room_ids
-            .get(target)
-            .ok()
-            .and_then(|id| rooms.by_id.get(id))
-            .and_then(|e| room_q.get(*e).ok())
-            .and_then(|r| images.get(&r.collision));
-        let droppable = match (pos, map) {
-            (Ok(p), Some(map)) => is_walkable(p, map),
-            // No position or the map hasn't loaded: allow the drop.
-            _ => true,
-        };
-        if !droppable {
-            return; // over a wall — keep holding it
-        }
-        let ground_z = carried.get(target).map_or(0.5, |c| c.0);
-        cursor.carrying = None;
-        commands.entity(target).remove::<CarriedByCursor>();
-        if let Ok(mut transform) = transforms.get_mut(target) {
-            transform.translation.z = ground_z;
-        }
+    let Ok((carriable, room_id, transform, sprite)) = items.get(target) else {
+        return;
+    };
+    if carriable.weight > cursor.max_weight {
         return;
     }
-
-    // Empty-handed and clicked a liftable carriable: pick it up.
-    if cursor.carrying.is_none() {
-        if let Ok(carriable) = carriables.get(target) {
-            if carriable.weight <= cursor.max_weight {
-                let original_z = transforms.get(target).map_or(0.5, |t| t.translation.z);
-                cursor.carrying = Some(target);
-                commands.entity(target).insert(CarriedByCursor(original_z));
-            }
-        }
-    }
+    let local = transform.translation.truncate();
+    // Hold the item by the point that was clicked.
+    let grab_offset = press.hit.position.map_or(Vec2::ZERO, |hit| {
+        local - (hit.truncate() - room_center(&rooms, &room_q, room_id))
+    });
+    cursor.carrying = Some(target);
+    commands.entity(target).insert(CarriedByCursor {
+        ground_z: transform.translation.z,
+        origin: local,
+        grab_offset,
+        color: sprite.color,
+    });
 }
 
-/// Keeps the carried item glued to the cursor, in its room's local space.
+/// Keeps the dragged item under the cursor, in its room's local space, rendered
+/// on top of everything and tinted when it can't be dropped where it is.
 fn carry_follow_cursor(
     cursor: Res<Cursor>,
     windows: Query<&Window>,
     camera: Single<(&Camera, &GlobalTransform)>,
     rooms: Res<Rooms>,
     room_q: Query<&room::Room>,
-    room_ids: Query<&RoomId>,
-    mut transforms: Query<&mut Transform>,
+    images: Res<Assets<Image>>,
+    mut carried: Query<(&CarriedByCursor, &RoomId, &mut Transform, &mut Sprite)>,
 ) {
     let Some(entity) = cursor.carrying else {
+        return;
+    };
+    let Ok((carry, room_id, mut transform, mut sprite)) = carried.get_mut(entity) else {
         return;
     };
     let Ok(window) = windows.single() else {
@@ -631,18 +718,47 @@ fn carry_follow_cursor(
     let Some(world) = cursor_world_position(window, camera, camera_transform) else {
         return;
     };
-    let center = room_ids
-        .get(entity)
-        .ok()
-        .and_then(|id| rooms.by_id.get(id))
-        .and_then(|e| room_q.get(*e).ok())
-        .map_or(Vec2::ZERO, |r| r.center);
-    if let Ok(mut transform) = transforms.get_mut(entity) {
-        let local = world - center;
-        transform.translation.x = local.x;
-        transform.translation.y = local.y;
-        transform.translation.z = CARRIED_Z;
+    let local = world - room_center(&rooms, &room_q, room_id) + carry.grab_offset;
+    transform.translation = local.extend(CARRIED_Z);
+    sprite.color = if can_drop(local, room_id, &rooms, &room_q, &images) {
+        carry.color
+    } else {
+        carry.color.mix(&BLOCKED_TINT, 0.6)
+    };
+}
+
+/// Sets the dragged item down once the left button is up: where it is if that's
+/// walkable floor, otherwise back where it was picked up. Checks "not pressed"
+/// rather than "just released" so a release the window never saw (e.g. let go
+/// outside it) still ends the drag.
+fn carry_release(
+    mouse: Res<ButtonInput<MouseButton>>,
+    mut commands: Commands,
+    mut cursor: ResMut<Cursor>,
+    rooms: Res<Rooms>,
+    room_q: Query<&room::Room>,
+    images: Res<Assets<Image>>,
+    mut carried: Query<(&CarriedByCursor, &RoomId, &mut Transform, &mut Sprite)>,
+) {
+    let Some(entity) = cursor.carrying else {
+        return;
+    };
+    if mouse.pressed(MouseButton::Left) {
+        return;
     }
+    cursor.carrying = None;
+    let Ok((carry, room_id, mut transform, mut sprite)) = carried.get_mut(entity) else {
+        return;
+    };
+    let pos = transform.translation.truncate();
+    let rest = if can_drop(pos, room_id, &rooms, &room_q, &images) {
+        pos
+    } else {
+        carry.origin
+    };
+    transform.translation = rest.extend(carry.ground_z);
+    sprite.color = carry.color;
+    commands.entity(entity).remove::<CarriedByCursor>();
 }
 
 #[derive(Event)]
@@ -665,12 +781,7 @@ fn testevent(
     };
     // The click is in world space; the selected pet navigates in its room's
     // local space, so rebase the destination onto the room centre.
-    let center = rooms
-        .by_id
-        .get(room_id)
-        .and_then(|e| room_q.get(*e).ok())
-        .map_or(Vec2::ZERO, |r| r.center);
-    nav.0 = Some(trigger.event().pos - center);
+    nav.0 = Some(trigger.event().pos - room_center(&rooms, &room_q, room_id));
 }
 
 fn update_pet_visuals(
@@ -690,5 +801,109 @@ fn update_pet_visuals(
         } else {
             base.0
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::asset::RenderAssetUsages;
+    use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+
+    const GROUND_Z: f32 = 0.4;
+    const ORIGIN: Vec2 = Vec2::new(-3.0, -2.0);
+    const TINT: Color = Color::srgb(0.2, 0.3, 0.4);
+
+    /// One 20x20 room whose collision map is entirely floor (`walkable`) or
+    /// entirely wall, holding a single item mid-drag at `held` (room-local),
+    /// picked up from [`ORIGIN`]. Returns the app and the item.
+    fn drag_app(walkable: bool, held: Vec2) -> (App, Entity) {
+        let mut app = App::new();
+        let alpha = if walkable { 255 } else { 0 };
+        let map = Image::new_fill(
+            Extent3d { width: 20, height: 20, depth_or_array_layers: 1 },
+            TextureDimension::D2,
+            &[255, 0, 0, alpha],
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::all(),
+        );
+        let mut images = Assets::<Image>::default();
+        let collision = images.add(map);
+        app.insert_resource(images);
+        app.init_resource::<ButtonInput<MouseButton>>();
+
+        let room = app
+            .world_mut()
+            .spawn(room::Room {
+                id: RoomId(0),
+                center: Vec2::new(500.0, 0.0),
+                half_size: Vec2::splat(10.0),
+                collision,
+            })
+            .id();
+        let mut rooms = Rooms::default();
+        rooms.by_id.insert(RoomId(0), room);
+        app.insert_resource(rooms);
+
+        let item = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(held.extend(CARRIED_Z)),
+                Sprite { color: TINT.mix(&BLOCKED_TINT, 0.6), ..default() },
+                RoomId(0),
+                CarriedByCursor {
+                    ground_z: GROUND_Z,
+                    origin: ORIGIN,
+                    grab_offset: Vec2::ZERO,
+                    color: TINT,
+                },
+            ))
+            .id();
+        app.insert_resource(Cursor { carrying: Some(item), max_weight: 5 });
+        app.add_systems(Update, carry_release);
+        (app, item)
+    }
+
+    fn assert_set_down(app: &App, item: Entity, at: Vec2) {
+        let tf = app.world().get::<Transform>(item).unwrap();
+        assert_eq!(tf.translation, at.extend(GROUND_Z), "item not set down at {at}");
+        assert_eq!(app.world().get::<Sprite>(item).unwrap().color, TINT, "tint not restored");
+        assert!(app.world().get::<CarriedByCursor>(item).is_none(), "still marked carried");
+        assert_eq!(app.world().resource::<Cursor>().carrying, None);
+    }
+
+    #[test]
+    fn releasing_over_floor_drops_item_there() {
+        let held = Vec2::new(4.0, 5.0);
+        let (mut app, item) = drag_app(true, held);
+        app.update();
+        assert_set_down(&app, item, held);
+    }
+
+    #[test]
+    fn releasing_over_wall_returns_item_to_pickup_spot() {
+        let (mut app, item) = drag_app(false, Vec2::new(4.0, 5.0));
+        app.update();
+        assert_set_down(&app, item, ORIGIN);
+    }
+
+    #[test]
+    fn releasing_outside_the_room_returns_item() {
+        // Off the edge of the collision map counts as not walkable.
+        let (mut app, item) = drag_app(true, Vec2::new(40.0, 0.0));
+        app.update();
+        assert_set_down(&app, item, ORIGIN);
+    }
+
+    #[test]
+    fn item_stays_held_while_button_is_down() {
+        let held = Vec2::new(4.0, 5.0);
+        let (mut app, item) = drag_app(true, held);
+        app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+        app.update();
+        assert!(app.world().get::<CarriedByCursor>(item).is_some(), "dropped while held");
+        assert_eq!(app.world().resource::<Cursor>().carrying, Some(item));
+        let tf = app.world().get::<Transform>(item).unwrap();
+        assert_eq!(tf.translation, held.extend(CARRIED_Z));
     }
 }

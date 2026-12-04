@@ -8,10 +8,12 @@
 //! so the animation can show it (running plays the walk cycle in place).
 //!
 //! These systems compare room-local positions and only ever pair a pet with a
-//! plate/treadmill that shares its [`RoomId`], so rooms stay isolated.
+//! plate/treadmill that shares its [`RoomId`], so rooms stay isolated. A plate
+//! or treadmill being dragged by the player is out of play until it's set down.
 
 use bevy::prelude::*;
 
+use crate::CarriedByCursor;
 use crate::room::RoomId;
 use crate::rts::NavigationDestination;
 use crate::virtualpet::VirtualPet;
@@ -74,8 +76,8 @@ pub fn pet_behavior(
     time: Res<Time>,
     mut gold: ResMut<Gold>,
     mut pets: Query<(&Transform, &RoomId, &mut VirtualPet, &mut PetActivity)>,
-    mut plates: Query<(&Transform, &RoomId, &mut Plate)>,
-    treadmills: Query<(&Transform, &RoomId), With<Treadmill>>,
+    mut plates: Query<(&Transform, &RoomId, &mut Plate), Without<CarriedByCursor>>,
+    treadmills: Query<(&Transform, &RoomId), (With<Treadmill>, Without<CarriedByCursor>)>,
 ) {
     let dt = time.delta_secs();
     for (pet_tf, pet_room, mut pet, mut activity) in &mut pets {
@@ -119,7 +121,7 @@ pub fn pet_behavior(
 /// destination (a player command, or a goal set last frame) alone.
 pub fn seek_food(
     mut pets: Query<(&Transform, &RoomId, &VirtualPet, &mut NavigationDestination)>,
-    plates: Query<(&Transform, &RoomId, &Plate)>,
+    plates: Query<(&Transform, &RoomId, &Plate), Without<CarriedByCursor>>,
 ) {
     for (tf, room, pet, mut nav) in &mut pets {
         if nav.0.is_some() || pet.hunger <= SEEK_HUNGER {
@@ -289,6 +291,34 @@ mod tests {
 
         assert!(app.world().resource::<Gold>().0 > 0.0, "no gold earned");
         assert_eq!(*app.world().get::<PetActivity>(pet_e).unwrap(), PetActivity::Running);
+    }
+
+    #[test]
+    fn carried_treadmill_and_plate_are_out_of_play() {
+        let mut app = test_app();
+        let pet_e = app
+            .world_mut()
+            .spawn((Transform::from_xyz(0.0, 0.0, 0.0), RoomId(0), pet(9.0), PetActivity::default()))
+            .id();
+        let carried = || CarriedByCursor {
+            ground_z: 0.4,
+            origin: Vec2::ZERO,
+            grab_offset: Vec2::ZERO,
+            color: Color::WHITE,
+        };
+        // Both are being dragged right past the pet.
+        app.world_mut()
+            .spawn((Transform::from_xyz(3.0, 0.0, 0.0), RoomId(0), Treadmill, carried()));
+        let plate_e = app
+            .world_mut()
+            .spawn((Transform::from_xyz(3.0, 0.0, 0.0), RoomId(0), Plate { food: 4.0 }, carried()))
+            .id();
+        app.add_systems(Update, pet_behavior);
+        app.update();
+
+        assert_eq!(*app.world().get::<PetActivity>(pet_e).unwrap(), PetActivity::Idle);
+        assert_eq!(app.world().resource::<Gold>().0, 0.0, "earned gold from a held treadmill");
+        assert_eq!(app.world().get::<Plate>(plate_e).unwrap().food, 4.0, "ate from a held plate");
     }
 
     #[test]

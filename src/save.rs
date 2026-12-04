@@ -20,9 +20,18 @@ use serde::{Deserialize, Serialize};
 use crate::behavior::{Gold, PLATE_FOOD, Plate};
 use crate::room::{Room, RoomId, Rooms, WorldDefs, move_room, spawn_rooms};
 use crate::virtualpet::VirtualPet;
-use crate::{BaseTint, CarriableKind, spawn_character, spawn_item};
+use crate::{
+    BaseTint, CarriableKind, CarriedByCursor, FISH_TANK_POS, ROOM_HOME, spawn_character,
+    spawn_item,
+};
 
 const SAVE_PATH: &str = "saves/world.ron";
+
+/// Format version written into new saves; older saves are upgraded by
+/// [`migrate`] when read.
+/// - 0: original format (no `version` field).
+/// - 1: the home fish tank is an item, no longer painted into the background.
+const SAVE_VERSION: u32 = 1;
 
 /// Fired to write the world to disk.
 #[derive(Event)]
@@ -44,6 +53,9 @@ impl Plugin for SavePlugin {
 
 #[derive(Serialize, Deserialize, Default, PartialEq, Debug)]
 pub struct SaveData {
+    /// Format version (see [`SAVE_VERSION`]); absent, and so 0, in old saves.
+    #[serde(default)]
+    pub version: u32,
     pub current: u32,
     /// Player currency. `#[serde(default)]` keeps pre-economy saves loadable.
     #[serde(default)]
@@ -94,12 +106,30 @@ pub fn save_exists() -> bool {
 pub fn read_save() -> Option<SaveData> {
     let text = fs::read_to_string(SAVE_PATH).ok()?;
     match ron::from_str(&text) {
-        Ok(data) => Some(data),
+        Ok(mut data) => {
+            migrate(&mut data);
+            Some(data)
+        }
         Err(err) => {
             warn!("failed to parse {SAVE_PATH}: {err}");
             None
         }
     }
+}
+
+/// Upgrades a save written by an older version of the game to [`SAVE_VERSION`].
+fn migrate(data: &mut SaveData) {
+    if data.version < 1 && !data.items.iter().any(|i| i.kind == CarriableKind::FishTank) {
+        // The tank used to be part of the home's background art, so every old
+        // save "had" one there.
+        data.items.push(ItemSave {
+            room: ROOM_HOME.0,
+            pos: FISH_TANK_POS.to_array(),
+            kind: CarriableKind::FishTank,
+            food: 0.0,
+        });
+    }
+    data.version = SAVE_VERSION;
 }
 
 fn save_keys(key: Res<ButtonInput<KeyCode>>, mut commands: Commands) {
@@ -122,9 +152,10 @@ fn on_save_request(
     gold: Res<Gold>,
     room_q: Query<&Room>,
     pets: Query<(&RoomId, &Transform, &BaseTint, &VirtualPet)>,
-    items: Query<(&RoomId, &Transform, &CarriableKind, Option<&Plate>)>,
+    items: Query<(&RoomId, &Transform, &CarriableKind, Option<&Plate>, Option<&CarriedByCursor>)>,
 ) {
     let mut data = SaveData {
+        version: SAVE_VERSION,
         current: rooms.current.0,
         gold: gold.0,
         ..default()
@@ -145,10 +176,12 @@ fn on_save_request(
             pet: pet.clone(),
         });
     }
-    for (id, transform, kind, plate) in &items {
+    for (id, transform, kind, plate, carried) in &items {
+        // An item mid-drag is saved where it was picked up, not in the air.
+        let pos = carried.map_or(transform.translation.truncate(), |c| c.origin);
         data.items.push(ItemSave {
             room: id.0,
-            pos: [transform.translation.x, transform.translation.y],
+            pos: pos.to_array(),
             kind: *kind,
             food: plate.map_or(0.0, |p| p.food),
         });
@@ -263,6 +296,7 @@ mod tests {
     #[test]
     fn save_round_trips_through_ron() {
         let data = SaveData {
+            version: SAVE_VERSION,
             current: 1,
             gold: 42.0,
             rooms: vec![
@@ -278,6 +312,7 @@ mod tests {
             items: vec![
                 ItemSave { room: 0, pos: [0.0, -7.0], kind: CarriableKind::Plate, food: 3.5 },
                 ItemSave { room: 0, pos: [40.0, -50.0], kind: CarriableKind::Treadmill, food: 0.0 },
+                ItemSave { room: 0, pos: [-6.0, -40.5], kind: CarriableKind::FishTank, food: 0.0 },
             ],
         };
         let text = ron::ser::to_string_pretty(&data, ron::ser::PrettyConfig::default()).unwrap();
@@ -290,5 +325,26 @@ mod tests {
         let parsed: SaveData = ron::from_str(legacy).unwrap();
         assert_eq!(parsed.gold, 0.0);
         assert_eq!(parsed.items[0].food, PLATE_FOOD);
+        assert_eq!(parsed.version, 0);
+    }
+
+    #[test]
+    fn migration_restores_fish_tank_once() {
+        // A version-0 save gets the tank that used to be in the background art.
+        let mut old: SaveData = ron::from_str("(current:0,rooms:[],pets:[],items:[])").unwrap();
+        migrate(&mut old);
+        assert_eq!(old.version, SAVE_VERSION);
+        let tanks: Vec<_> = old.items.iter().filter(|i| i.kind == CarriableKind::FishTank).collect();
+        assert_eq!(tanks.len(), 1);
+        assert_eq!(tanks[0].room, ROOM_HOME.0);
+        assert_eq!(tanks[0].pos, FISH_TANK_POS.to_array());
+
+        // Migrating again (or a current save) adds nothing — the player may
+        // have moved the tank, or even put it in another room.
+        migrate(&mut old);
+        let mut current = SaveData { version: SAVE_VERSION, ..default() };
+        migrate(&mut current);
+        assert_eq!(old.items.len(), 1);
+        assert!(current.items.is_empty());
     }
 }

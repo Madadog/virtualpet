@@ -3,17 +3,24 @@
 //! Screenshots are taken with Bevy's own [`Screenshot`] API, which writes the
 //! exact framebuffer to `/tmp/vp/*.png` — no compositor, no window hunting.
 //! [`ScreenshotPlugin`] adds an always-on F12 manual capture. [`ScenarioPlugin`]
-//! runs a scripted [`Action`] list (wait / screenshot / click a door / save /
-//! load / exit) so interactions can be exercised and captured headlessly via
-//! `VP_SCENARIO=<name>`. Input is injected synthetically (events + the same
-//! effects the real input produces), so there is no dependency on OS-level
-//! input tools.
+//! runs a scripted [`Action`] list (wait / screenshot / click a door / mouse
+//! moves and presses / save / load / exit) so interactions can be exercised and
+//! captured headlessly via `VP_SCENARIO=<name>`. Input is injected
+//! synthetically — door clicks apply their effect directly, while mouse actions
+//! write the same window cursor position and messages a real mouse produces
+//! (both the typed `CursorMoved` / `MouseButtonInput` that `ButtonInput` reads
+//! and the `WindowEvent` copies that picking reads), so they behave like the
+//! real thing. No OS-level input tools are needed.
 
 use std::fs;
 
+use bevy::input::ButtonState;
+use bevy::input::mouse::MouseButtonInput;
 use bevy::prelude::*;
 use bevy::render::view::window::screenshot::{Screenshot, save_to_disk};
+use bevy::window::{CursorMoved, WindowEvent};
 
+use crate::CarriableKind;
 use crate::room::{CameraController, Door, Room, RoomId, Rooms};
 use crate::save::{LoadRequest, SaveRequest};
 
@@ -62,6 +69,15 @@ pub enum Action {
     Shot(&'static str),
     /// Focus the room reached by the first door in the given room (a door click).
     ClickDoor(RoomId),
+    /// Put the mouse cursor over the first item of this kind, offset (world
+    /// units) from the item's position.
+    CursorToItem(CarriableKind, Vec2),
+    /// Put the mouse cursor at a room-local point.
+    CursorTo(RoomId, Vec2),
+    /// Press the left mouse button.
+    MouseDown,
+    /// Release the left mouse button.
+    MouseUp,
     /// Save the world.
     Save,
     /// Reload the world from disk.
@@ -104,6 +120,10 @@ fn run_scenario(
     doors: Query<(&Door, &RoomId)>,
     mut cam: Query<&mut CameraController>,
     mut exit: MessageWriter<AppExit>,
+    mut windows: Query<(Entity, &mut Window)>,
+    camera: Query<(&Camera, &GlobalTransform)>,
+    items: Query<(&CarriableKind, &GlobalTransform)>,
+    mut input: MouseWriters,
 ) {
     let Some(&action) = runner.actions.get(runner.index) else {
         return;
@@ -126,6 +146,36 @@ fn run_scenario(
                 focus_room(&mut rooms, &room_q, &mut cam, door.target, door.target_anchor);
             } else {
                 warn!("scenario: no door found in room {room:?}");
+            }
+            true
+        }
+        Action::CursorToItem(kind, offset) => {
+            match items.iter().find(|(k, _)| **k == kind) {
+                Some((_, tf)) => {
+                    let world = tf.translation().truncate() + offset;
+                    move_cursor(world, &mut windows, &camera, &mut input);
+                }
+                None => warn!("scenario: no {kind:?} found"),
+            }
+            true
+        }
+        Action::CursorTo(room, local) => {
+            match rooms.by_id.get(&room).and_then(|e| room_q.get(*e).ok()) {
+                Some(r) => move_cursor(r.center + local, &mut windows, &camera, &mut input),
+                None => warn!("scenario: no room {room:?}"),
+            }
+            true
+        }
+        Action::MouseDown | Action::MouseUp => {
+            let state = if matches!(action, Action::MouseDown) {
+                ButtonState::Pressed
+            } else {
+                ButtonState::Released
+            };
+            if let Ok((window, _)) = windows.single() {
+                let event = MouseButtonInput { button: MouseButton::Left, state, window };
+                input.buttons.write(event);
+                input.window.write(WindowEvent::MouseButtonInput(event));
             }
             true
         }
@@ -168,6 +218,40 @@ fn focus_room(
             controller.offset = center + anchor;
         }
     }
+}
+
+/// Where synthetic mouse input is written: the typed messages and the
+/// `WindowEvent` stream, mirroring what bevy_winit sends for a real mouse.
+#[derive(bevy::ecs::system::SystemParam)]
+struct MouseWriters<'w> {
+    moved: MessageWriter<'w, CursorMoved>,
+    buttons: MessageWriter<'w, MouseButtonInput>,
+    window: MessageWriter<'w, WindowEvent>,
+}
+
+/// Moves the mouse cursor to a world-space point, as a real mouse would: sets
+/// the window's cursor position (read by gameplay, e.g. dragging) and sends the
+/// cursor-moved messages (read by picking).
+fn move_cursor(
+    world: Vec2,
+    windows: &mut Query<(Entity, &mut Window)>,
+    camera: &Query<(&Camera, &GlobalTransform)>,
+    input: &mut MouseWriters,
+) {
+    let Ok((camera, camera_tf)) = camera.single() else {
+        return;
+    };
+    let Ok(position) = camera.world_to_viewport(camera_tf, world.extend(0.0)) else {
+        warn!("scenario: {world} is off screen");
+        return;
+    };
+    let Ok((window_entity, mut window)) = windows.single_mut() else {
+        return;
+    };
+    window.set_cursor_position(Some(position));
+    let event = CursorMoved { window: window_entity, position, delta: None };
+    input.moved.write(event.clone());
+    input.window.write(WindowEvent::CursorMoved(event));
 }
 
 fn capture(commands: &mut Commands, name: String) {

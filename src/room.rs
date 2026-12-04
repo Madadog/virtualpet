@@ -68,7 +68,32 @@ pub struct Rooms {
 pub struct Door {
     pub target: RoomId,
     pub target_anchor: Vec2,
+    pub wall: Wall,
 }
+
+/// Which wall of a room a door is set into. Rooms are drawn in one-point
+/// perspective, so this picks the door's art: a flat door faces you on the back
+/// wall, and the side walls get the slanted door (mirrored for the right wall).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wall {
+    Back,
+    Left,
+    Right,
+}
+
+impl Wall {
+    /// The door sprite for this wall and whether it is mirrored.
+    pub fn door_art(self) -> (&'static str, bool) {
+        match self {
+            Wall::Back => ("obj/door.png", false),
+            Wall::Left => ("obj/door_diagonal.png", false),
+            Wall::Right => ("obj/door_diagonal.png", true),
+        }
+    }
+}
+
+/// Z of doors: on the wall, behind items and pets standing on the floor.
+const DOOR_Z: f32 = 0.2;
 
 /// The clear-colour overlay shown over a room while it is not focused.
 #[derive(Component)]
@@ -93,13 +118,16 @@ pub struct RoomDef {
     pub populate: Option<fn(&mut Commands, &AssetServer, Entity, RoomId)>,
 }
 
-/// A bidirectional door between two rooms, anchored at a local point in each.
+/// A bidirectional door between two rooms. Each end is the room-local centre of
+/// the door sprite and the wall it sits on.
 #[derive(Clone, Copy)]
 pub struct DoorLink {
     pub a: RoomId,
     pub a_anchor: Vec2,
+    pub a_wall: Wall,
     pub b: RoomId,
     pub b_anchor: Vec2,
+    pub b_wall: Wall,
 }
 
 /// The authored world kept around for the solver and for rebuilding on load.
@@ -157,10 +185,12 @@ pub fn spawn_rooms(
     // Each link becomes a door child in both of its rooms.
     for link in links {
         if let Some(&room) = rooms.by_id.get(&link.a) {
-            spawn_door(commands, assets, room, link.a, link.a_anchor, link.b, link.b_anchor);
+            let door = Door { target: link.b, target_anchor: link.b_anchor, wall: link.a_wall };
+            spawn_door(commands, assets, room, link.a, link.a_anchor, door);
         }
         if let Some(&room) = rooms.by_id.get(&link.b) {
-            spawn_door(commands, assets, room, link.b, link.b_anchor, link.a, link.a_anchor);
+            let door = Door { target: link.a, target_anchor: link.a_anchor, wall: link.b_wall };
+            spawn_door(commands, assets, room, link.b, link.b_anchor, door);
         }
     }
 
@@ -174,14 +204,18 @@ fn spawn_door(
     room: Entity,
     room_id: RoomId,
     anchor: Vec2,
-    target: RoomId,
-    target_anchor: Vec2,
+    door: Door,
 ) {
+    let (image, flip_x) = door.wall.door_art();
     commands.spawn((
-        Sprite::from_image(assets.load("obj/door.png")),
-        Transform::from_translation(anchor.extend(1.0)),
+        Sprite {
+            image: assets.load(image),
+            flip_x,
+            ..default()
+        },
+        Transform::from_translation(anchor.extend(DOOR_Z)),
         Pickable::default(),
-        Door { target, target_anchor },
+        door,
         room_id,
         ChildOf(room),
     ));
@@ -416,8 +450,10 @@ mod tests {
             links: vec![DoorLink {
                 a: RoomId(0),
                 a_anchor: Vec2::new(90.0, 0.0),
+                a_wall: Wall::Right,
                 b: RoomId(1),
                 b_anchor: Vec2::new(-90.0, 0.0),
+                b_wall: Wall::Left,
             }],
         });
 
