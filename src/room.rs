@@ -5,7 +5,8 @@
 //! dimming overlay are all parented to it. Because of that, relocating a room is
 //! a single transform write ([`move_room`]); Bevy's transform propagation drags
 //! the contents along. Rooms are placed automatically by the packing solver in
-//! [`crate::layout`], and door clicks glide the camera between them.
+//! [`crate::layout`]. Clicking a door, or anywhere on a dimmed (unfocused)
+//! room, focuses that room and glides the camera to it.
 
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -27,7 +28,8 @@ impl Plugin for RoomPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Rooms>()
             .add_systems(Update, (size_rooms, run_layout, update_dim, camera_control).chain())
-            .add_observer(door_clicked);
+            .add_observer(door_clicked)
+            .add_observer(dimmed_room_clicked);
     }
 }
 
@@ -95,7 +97,10 @@ impl Wall {
 /// Z of doors: on the wall, behind items and pets standing on the floor.
 const DOOR_Z: f32 = 0.2;
 
-/// The clear-colour overlay shown over a room while it is not focused.
+/// The clear-colour overlay shown over a room while it is not focused. It is
+/// pickable and covers the whole room, so while a room is dimmed a click
+/// anywhere on it focuses it (see [`dimmed_room_clicked`]) rather than reaching
+/// its contents. Hidden over the focused room, where it can't be picked.
 #[derive(Component)]
 pub struct DimOverlay;
 
@@ -173,7 +178,7 @@ pub fn spawn_rooms(
                         ..default()
                     },
                     Transform::from_xyz(0.0, 0.0, DIM_Z),
-                    Pickable::IGNORE,
+                    Pickable::default(),
                     DimOverlay,
                     def.id,
                 ));
@@ -355,6 +360,20 @@ fn camera_control(
     }
 }
 
+/// Makes `target` the focused room and aims the camera at `at` (world space;
+/// the camera clamps it into the room).
+pub fn focus_room(
+    rooms: &mut Rooms,
+    cam: &mut Query<&mut CameraController>,
+    target: RoomId,
+    at: Vec2,
+) {
+    rooms.current = target;
+    for mut controller in cam {
+        controller.offset = at;
+    }
+}
+
 /// Clicking a door focuses its target room and glides the camera to the partner
 /// doorway.
 fn door_clicked(
@@ -370,17 +389,30 @@ fn door_clicked(
     let Ok(door) = doors.get(press.entity) else {
         return;
     };
-    rooms.current = door.target;
-    let arrival = rooms
-        .by_id
-        .get(&door.target)
-        .and_then(|e| room_q.get(*e).ok())
-        .map(|room| room.center + door.target_anchor);
-    if let Some(arrival) = arrival {
-        for mut controller in &mut cam {
-            controller.offset = arrival;
-        }
+    let Some(center) = rooms.by_id.get(&door.target).and_then(|e| room_q.get(*e).ok()).map(|r| r.center)
+    else {
+        return;
+    };
+    focus_room(&mut rooms, &mut cam, door.target, center + door.target_anchor);
+}
+
+/// Clicking a dimmed room focuses it, centring the camera on the clicked spot.
+/// A click (press and release on the same room) rather than a press, so letting
+/// go of a dragged item over another room doesn't count.
+fn dimmed_room_clicked(
+    click: On<PointerClick>,
+    overlays: Query<(&RoomId, &GlobalTransform), With<DimOverlay>>,
+    mut rooms: ResMut<Rooms>,
+    mut cam: Query<&mut CameraController>,
+) {
+    if click.button != PointerButton::Primary {
+        return;
     }
+    let Ok((&id, overlay_tf)) = overlays.get(click.entity) else {
+        return;
+    };
+    let at = click.hit.position.map_or(overlay_tf.translation().truncate(), |p| p.truncate());
+    focus_room(&mut rooms, &mut cam, id, at);
 }
 
 #[cfg(test)]

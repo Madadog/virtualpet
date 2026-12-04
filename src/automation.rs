@@ -21,7 +21,7 @@ use bevy::render::view::window::screenshot::{Screenshot, save_to_disk};
 use bevy::window::{CursorMoved, WindowEvent};
 
 use crate::CarriableKind;
-use crate::room::{CameraController, Door, Room, RoomId, Rooms};
+use crate::room::{CameraController, Door, Room, RoomId, Rooms, focus_room};
 use crate::save::{LoadRequest, SaveRequest};
 
 const SHOT_DIR: &str = "/tmp/vp";
@@ -143,7 +143,12 @@ fn run_scenario(
         }
         Action::ClickDoor(room) => {
             if let Some((door, _)) = doors.iter().find(|(_, id)| **id == room) {
-                focus_room(&mut rooms, &room_q, &mut cam, door.target, door.target_anchor);
+                let center = rooms
+                    .by_id
+                    .get(&door.target)
+                    .and_then(|e| room_q.get(*e).ok())
+                    .map_or(Vec2::ZERO, |r| r.center);
+                focus_room(&mut rooms, &mut cam, door.target, center + door.target_anchor);
             } else {
                 warn!("scenario: no door found in room {room:?}");
             }
@@ -195,28 +200,6 @@ fn run_scenario(
     if done {
         runner.index += 1;
         runner.wait = 0;
-    }
-}
-
-/// The effect of a door click: focus `target` and aim the camera at the doorway
-/// you arrive at. Shared shape with `room::door_clicked`.
-fn focus_room(
-    rooms: &mut Rooms,
-    room_q: &Query<&Room>,
-    cam: &mut Query<&mut CameraController>,
-    target: RoomId,
-    anchor: Vec2,
-) {
-    rooms.current = target;
-    if let Some(center) = rooms
-        .by_id
-        .get(&target)
-        .and_then(|e| room_q.get(*e).ok())
-        .map(|r| r.center)
-    {
-        for mut controller in cam {
-            controller.offset = center + anchor;
-        }
     }
 }
 

@@ -17,7 +17,8 @@ use std::path::Path;
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::behavior::{Gold, PLATE_FOOD, Plate};
+use crate::behavior::{PLATE_FOOD, Plate};
+use crate::gold::{Coin, CoinArt, CoinState, Gold, spawn_coin};
 use crate::room::{Room, RoomId, Rooms, WorldDefs, move_room, spawn_rooms};
 use crate::virtualpet::VirtualPet;
 use crate::{
@@ -63,6 +64,17 @@ pub struct SaveData {
     pub rooms: Vec<RoomSave>,
     pub pets: Vec<PetSave>,
     pub items: Vec<ItemSave>,
+    /// Coins lying around uncollected. Absent in older saves.
+    #[serde(default)]
+    pub coins: Vec<CoinSave>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug)]
+pub struct CoinSave {
+    pub room: u32,
+    /// Room-local floor position.
+    pub pos: [f32; 2],
+    pub value: f32,
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Debug)]
@@ -153,6 +165,7 @@ fn on_save_request(
     room_q: Query<&Room>,
     pets: Query<(&RoomId, &Transform, &BaseTint, &VirtualPet)>,
     items: Query<(&RoomId, &Transform, &CarriableKind, Option<&Plate>, Option<&CarriedByCursor>)>,
+    coins: Query<(&RoomId, &Coin)>,
 ) {
     let mut data = SaveData {
         version: SAVE_VERSION,
@@ -186,6 +199,14 @@ fn on_save_request(
             food: plate.map_or(0.0, |p| p.food),
         });
     }
+    for (id, coin) in &coins {
+        match coin.state {
+            // Already on its way into the HUD: it's as good as banked.
+            CoinState::Collected { .. } => data.gold += coin.value,
+            // Mid-air or in the magnet's grip: saved lying on the floor below.
+            _ => data.coins.push(CoinSave { room: id.0, pos: coin.ground.to_array(), value: coin.value }),
+        }
+    }
     match ron::ser::to_string_pretty(&data, ron::ser::PrettyConfig::default()) {
         Ok(text) => {
             if let Err(err) = fs::create_dir_all("saves").and_then(|_| fs::write(SAVE_PATH, text)) {
@@ -208,12 +229,20 @@ fn on_load_request(
     world: Res<WorldDefs>,
     mut rooms: ResMut<Rooms>,
     existing: Query<Entity, With<Room>>,
+    coins: Query<(Entity, &Coin)>,
 ) {
     let Some(data) = read_save() else {
         return;
     };
     for entity in &existing {
         commands.entity(entity).despawn();
+    }
+    // Room contents go with their rooms, but coins flying to the HUD have left
+    // their room; they'd bank gold on top of the loaded amount.
+    for (entity, coin) in &coins {
+        if matches!(coin.state, CoinState::Collected { .. }) {
+            commands.entity(entity).despawn();
+        }
     }
     let mut rebuilt = spawn_rooms(&mut commands, &asset_server, &world.defs, &world.links);
     rebuilt.current = RoomId(data.current);
@@ -228,6 +257,7 @@ fn on_load_request(
 fn apply_load(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
+    coin_art: Res<CoinArt>,
     pending: Option<Res<PendingLoad>>,
     mut gold: ResMut<Gold>,
     rooms: Res<Rooms>,
@@ -283,6 +313,12 @@ fn apply_load(
             );
         }
     }
+    for c in &data.coins {
+        if let Some(&room) = rooms.by_id.get(&RoomId(c.room)) {
+            let coin = Coin::resting(c.value, Vec2::from(c.pos));
+            spawn_coin(&mut commands, &coin_art, room, RoomId(c.room), coin);
+        }
+    }
     gold.0 = data.gold;
 
     commands.remove_resource::<PendingLoad>();
@@ -309,6 +345,7 @@ mod tests {
                 color: [0.1, 0.2, 0.3, 1.0],
                 pet: VirtualPet::new("Pochi".to_string()),
             }],
+            coins: vec![CoinSave { room: 0, pos: [-20.0, -60.0], value: 5.0 }],
             items: vec![
                 ItemSave { room: 0, pos: [0.0, -7.0], kind: CarriableKind::Plate, food: 3.5 },
                 ItemSave { room: 0, pos: [40.0, -50.0], kind: CarriableKind::Treadmill, food: 0.0 },
@@ -326,6 +363,7 @@ mod tests {
         assert_eq!(parsed.gold, 0.0);
         assert_eq!(parsed.items[0].food, PLATE_FOOD);
         assert_eq!(parsed.version, 0);
+        assert!(parsed.coins.is_empty());
     }
 
     #[test]

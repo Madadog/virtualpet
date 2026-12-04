@@ -10,15 +10,20 @@ use crate::room::{
 use crate::rts::{NavigationDestination, RtsController, RtsPlugin, Selectable};
 use crate::automation::{Action, AutomationActive, ScenarioPlugin, ScreenshotPlugin};
 use crate::behavior::{
-    EconomyPlugin, FoodPellets, PLATE_FOOD, PetActivity, Plate, Treadmill, pet_behavior, seek_food,
+    BeltFrames, EconomyPlugin, FoodPellets, PLATE_FOOD, PetActivity, Plate, Treadmill, pet_behavior,
+    seek_food,
 };
+use crate::gold::GoldPlugin;
+use crate::outline::OutlinePlugin;
 use crate::save::SavePlugin;
 use crate::virtualpet::VirtualPet;
 
 mod animation;
 mod automation;
 mod behavior;
+mod gold;
 mod layout;
+mod outline;
 mod room;
 mod rts;
 mod save;
@@ -54,6 +59,8 @@ fn main() {
         SavePlugin,
         ScreenshotPlugin,
         EconomyPlugin,
+        GoldPlugin,
+        OutlinePlugin,
     ))
     .insert_resource(ClearColor(Color::srgb(0.9, 0.9, 0.9)))
     .insert_resource(Cursor {
@@ -107,6 +114,68 @@ fn scenario(name: &str) -> Vec<Action> {
             Action::Wait(90),
             Action::Shot("10_economy"),
             Action::Wait(15),
+            Action::Exit,
+        ],
+        // Go outside through the door, then click the dimmed home to go back.
+        "focus" => vec![
+            Action::WaitReady,
+            Action::Wait(40),
+            Action::ClickDoor(ROOM_HOME),
+            Action::Wait(40),
+            Action::Shot("30_outside_focused"),
+            Action::CursorTo(ROOM_HOME, Vec2::new(60.0, 0.0)),
+            Action::Wait(3),
+            Action::MouseDown,
+            Action::Wait(2),
+            Action::MouseUp,
+            Action::Wait(40),
+            Action::Shot("31_home_refocused"),
+            Action::Wait(5),
+            Action::Exit,
+        ],
+        // Tama runs and the treadmill flings coins off the back of the belt;
+        // the cursor then sweeps over them and they fly into the HUD.
+        "gold" => vec![
+            Action::WaitReady,
+            // Park the cursor on the wall, out of magnet range of the coins.
+            Action::CursorTo(ROOM_HOME, Vec2::new(-100.0, 70.0)),
+            Action::Wait(300),
+            Action::Shot("40_coins"),
+            Action::CursorTo(ROOM_HOME, Vec2::new(0.0, -52.0)),
+            Action::Wait(4),
+            Action::Shot("41_collecting"),
+            Action::Wait(6),
+            Action::Shot("42_flying"),
+            Action::CursorTo(ROOM_HOME, Vec2::new(-25.0, -60.0)),
+            Action::Wait(4),
+            Action::Shot("43_more"),
+            Action::CursorTo(ROOM_HOME, Vec2::new(-60.0, -75.0)),
+            Action::Wait(60),
+            Action::Shot("44_banked"),
+            Action::Wait(5),
+            Action::Exit,
+        ],
+        // Outlines: select Tama, hover the fish tank, then hold the plate.
+        "outline" => vec![
+            Action::WaitReady,
+            Action::Wait(40),
+            Action::CursorTo(ROOM_HOME, Vec2::new(40.0, -25.0)),
+            Action::Wait(3),
+            Action::MouseDown,
+            Action::Wait(2),
+            Action::MouseUp,
+            Action::CursorToItem(CarriableKind::FishTank, Vec2::new(10.0, 32.0)),
+            Action::Wait(4),
+            Action::Shot("50_selected_and_hover"),
+            Action::CursorToItem(CarriableKind::Plate, Vec2::new(-6.0, 0.0)),
+            Action::Wait(3),
+            Action::MouseDown,
+            Action::Wait(3),
+            Action::CursorTo(ROOM_HOME, Vec2::new(-70.0, -60.0)),
+            Action::Wait(4),
+            Action::Shot("51_holding_plate"),
+            Action::MouseUp,
+            Action::Wait(5),
             Action::Exit,
         ],
         // Drag-and-drop: pull the treadmill out from under Tama (she stops
@@ -382,6 +451,12 @@ pub(crate) fn spawn_character(
     ));
 }
 
+/// Belt animation frames in `obj/treadmill_<n>.png`.
+const TREADMILL_FRAMES: usize = 3;
+/// Where the runner stands in the 64x52 treadmill art: the centre of pixel
+/// column 31, on the bottom edge of belt row 39 (12px up from the bottom).
+const TREADMILL_ANCHOR: Vec2 = Vec2::new(31.5 / 64.0 - 0.5, 12.0 / 52.0 - 0.5);
+
 /// Spawns a carriable item as a child of `room` at a room-local position.
 /// `food` only matters for a plate.
 pub(crate) fn spawn_item(
@@ -422,28 +497,28 @@ pub(crate) fn spawn_item(
         }
         CarriableKind::Treadmill => {
             // Pets standing on it run for gold (see `behavior::pet_behavior`).
-            // Drawn as a simple base with a lighter belt stripe until it has
-            // real art; only the base is pickable, the stripe lets clicks through.
+            // Its position is the runner's spot on the belt. The near handrail
+            // is repeated on a child layer above the pets, so a runner is drawn
+            // between the two rails.
+            let frames: Vec<Handle<Image>> = (0..TREADMILL_FRAMES)
+                .map(|i| asset_server.load(format!("obj/treadmill_{i}.png")))
+                .collect();
             commands.spawn((
-                Sprite {
-                    color: Color::srgb(0.25, 0.25, 0.3),
-                    custom_size: Some(Vec2::new(54.0, 30.0)),
-                    ..default()
-                },
+                Sprite::from_image(frames[0].clone()),
+                Anchor(TREADMILL_ANCHOR),
                 Transform::from_xyz(local_pos.x, local_pos.y, 0.4),
                 Carriable { weight: 3 },
                 Pickable::default(),
-                Treadmill,
+                Treadmill::default(),
+                BeltFrames::new(frames),
                 CarriableKind::Treadmill,
                 room_id,
                 ChildOf(room),
                 children![(
-                    Sprite {
-                        color: Color::srgb(0.5, 0.5, 0.55),
-                        custom_size: Some(Vec2::new(50.0, 14.0)),
-                        ..default()
-                    },
-                    Transform::from_xyz(0.0, 2.0, 0.1),
+                    Sprite::from_image(asset_server.load("obj/treadmill_front.png")),
+                    Anchor(TREADMILL_ANCHOR),
+                    // 0.4 + 0.7 puts the rail just above pets (z 1.0).
+                    Transform::from_xyz(0.0, 0.0, 0.7),
                 )],
             ));
         }
@@ -538,13 +613,15 @@ fn animate_walk(
     )>,
 ) {
     for (transform, target, activity, mut animator) in &mut sprite_position {
-        // Running on a treadmill plays the walk cycle in place; otherwise the
-        // animation follows whether the pet is travelling to a destination.
-        if *activity == PetActivity::Running {
-            animator.animation_index = AnimationIndex::Walking;
-        } else if let Some(dest) = target.0 {
+        // Travelling plays the walk cycle toward the destination; running on a
+        // treadmill plays it in place, facing the console.
+        if let Some(dest) = target.0 {
             let dir = (dest - transform.translation.truncate()).normalize_or_zero();
             animator.direction = Dir2::from_xy(dir.x, dir.y).unwrap_or(animator.direction);
+            animator.animation_index = AnimationIndex::Walking;
+        } else if *activity == PetActivity::Running {
+            // Face the console, which is on the right of the treadmill art.
+            animator.direction = Dir2::X;
             animator.animation_index = AnimationIndex::Walking;
         } else {
             animator.set_animation_index(AnimationIndex::Idle);

@@ -1,7 +1,9 @@
 //! Pet livelihood: eating from plates and running on treadmills for gold.
 //!
 //! Both mechanics are proximity-driven and run every frame. A pet standing on a
-//! treadmill runs in place and earns [`Gold`]; a hungry pet next to a plate that
+//! treadmill hops onto the belt and runs in place, and the treadmill builds up
+//! gold that it shoots out as coins (see [`crate::gold`]); a hungry pet next to
+//! a plate that
 //! still holds food nibbles it, lowering its hunger and the plate's food. Hungry
 //! pets also seek food on their own ([`seek_food`]), walking to the nearest
 //! stocked plate in their room. The current choice is recorded in [`PetActivity`]
@@ -23,16 +25,16 @@ const EAT_RANGE: f32 = 28.0;
 const RUN_RANGE: f32 = 28.0;
 /// Hunger/food units transferred per second while eating.
 const EAT_RATE: f32 = 2.0;
-/// Gold earned per second while a pet runs on a treadmill.
-const GOLD_PER_SEC: f32 = 5.0;
+/// Gold a treadmill builds up per second while a pet runs on it.
+pub const GOLD_PER_SEC: f32 = 5.0;
+/// Speed (px/s) at which a running pet steps onto the middle of the belt.
+const HOP_ON_SPEED: f32 = 60.0;
+/// Seconds per belt frame while a treadmill is running.
+const BELT_FRAME_SECS: f32 = 0.08;
 /// A pet hungrier than this will walk to food on its own.
 const SEEK_HUNGER: f32 = 6.0;
 /// Food a freshly served plate holds.
 pub const PLATE_FOOD: f32 = 8.0;
-
-/// The player's currency, earned by pets running on treadmills.
-#[derive(Resource, Default, Clone, Copy, Debug)]
-pub struct Gold(pub f32);
 
 /// A plate of food. `food` is the amount remaining; the pellet sprite child
 /// ([`FoodPellets`]) is hidden once it reaches zero.
@@ -46,9 +48,29 @@ pub struct Plate {
 #[derive(Component)]
 pub struct FoodPellets;
 
-/// A treadmill: a pet standing on it runs and generates [`Gold`].
+/// A treadmill. Its position is the spot on the belt where a runner stands; a
+/// pet near it runs there and the treadmill accrues gold for it.
+#[derive(Component, Default, Clone, Copy, Debug)]
+pub struct Treadmill {
+    /// Gold earned but not yet shot out as a coin.
+    pub pending: f32,
+    /// Whether a pet ran on it this frame (drives the belt animation).
+    pub in_use: bool,
+}
+
+/// The belt animation frames of a treadmill, cycled while it is in use.
 #[derive(Component)]
-pub struct Treadmill;
+pub struct BeltFrames {
+    pub frames: Vec<Handle<Image>>,
+    pub frame: usize,
+    pub timer: Timer,
+}
+
+impl BeltFrames {
+    pub fn new(frames: Vec<Handle<Image>>) -> Self {
+        Self { frames, frame: 0, timer: Timer::from_seconds(BELT_FRAME_SECS, TimerMode::Repeating) }
+    }
+}
 
 /// What a pet is doing this frame, set by [`pet_behavior`] and read by the
 /// animation. Recomputed every frame, so it is never saved.
@@ -64,33 +86,62 @@ pub struct EconomyPlugin;
 
 impl Plugin for EconomyPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Gold>()
-            .add_systems(Startup, setup_hud)
-            .add_systems(Update, (update_plate_visuals, update_hud));
+        app.add_systems(Update, (update_plate_visuals, animate_belts));
     }
 }
 
-/// Decides each pet's activity by proximity: running on a treadmill (earning
-/// gold) takes precedence; otherwise a hungry pet next to a stocked plate eats.
+/// Decides each pet's activity by proximity: running on a treadmill (which
+/// accrues gold on the treadmill) takes precedence; otherwise a hungry pet next
+/// to a stocked plate eats. A runner with nowhere else to go steps onto the
+/// middle of the belt.
 pub fn pet_behavior(
     time: Res<Time>,
-    mut gold: ResMut<Gold>,
-    mut pets: Query<(&Transform, &RoomId, &mut VirtualPet, &mut PetActivity)>,
-    mut plates: Query<(&Transform, &RoomId, &mut Plate), Without<CarriedByCursor>>,
-    treadmills: Query<(&Transform, &RoomId), (With<Treadmill>, Without<CarriedByCursor>)>,
+    mut pets: Query<(
+        &mut Transform,
+        &RoomId,
+        &mut VirtualPet,
+        &mut PetActivity,
+        Option<&NavigationDestination>,
+    )>,
+    mut plates: Query<
+        (&Transform, &RoomId, &mut Plate),
+        (Without<CarriedByCursor>, Without<VirtualPet>),
+    >,
+    mut treadmills: Query<
+        (&Transform, &RoomId, &mut Treadmill),
+        (Without<CarriedByCursor>, Without<VirtualPet>),
+    >,
 ) {
     let dt = time.delta_secs();
-    for (pet_tf, pet_room, mut pet, mut activity) in &mut pets {
+    for (_, _, mut treadmill) in &mut treadmills {
+        treadmill.in_use = false;
+    }
+    for (mut pet_tf, pet_room, mut pet, mut activity, nav) in &mut pets {
         *activity = PetActivity::Idle;
         let pos = pet_tf.translation.truncate();
 
         // On a treadmill? Run in place for gold (and don't also eat).
-        let running = treadmills
-            .iter()
-            .any(|(tf, room)| room == pet_room && pos.distance(tf.translation.truncate()) <= RUN_RANGE);
-        if running {
-            gold.0 += GOLD_PER_SEC * dt;
+        let nearest = treadmills
+            .iter_mut()
+            .filter(|(tf, room, _)| {
+                *room == pet_room && pos.distance(tf.translation.truncate()) <= RUN_RANGE
+            })
+            .min_by(|(a, _, _), (b, _, _)| {
+                let da = pos.distance_squared(a.translation.truncate());
+                let db = pos.distance_squared(b.translation.truncate());
+                da.total_cmp(&db)
+            });
+        if let Some((tf, _, mut treadmill)) = nearest {
+            treadmill.pending += GOLD_PER_SEC * dt;
+            treadmill.in_use = true;
             *activity = PetActivity::Running;
+            // Hop onto the belt, unless walking somewhere (e.g. off it).
+            if nav.is_none_or(|n| n.0.is_none()) {
+                let spot = tf.translation.truncate();
+                let step = pos.move_towards(spot, HOP_ON_SPEED * dt);
+                pet_tf.translation.x = step.x;
+                pet_tf.translation.y = step.y;
+            }
             continue;
         }
 
@@ -112,6 +163,19 @@ pub fn pet_behavior(
             pet.hunger = (pet.hunger - bite).max(0.0);
             *activity = PetActivity::Eating;
             break;
+        }
+    }
+}
+
+/// Runs the belt of every treadmill in use.
+fn animate_belts(time: Res<Time>, mut belts: Query<(&Treadmill, &mut BeltFrames, &mut Sprite)>) {
+    for (treadmill, mut belt, mut sprite) in &mut belts {
+        if !treadmill.in_use || belt.frames.is_empty() {
+            continue;
+        }
+        if belt.timer.tick(time.delta()).just_finished() {
+            belt.frame = (belt.frame + 1) % belt.frames.len();
+            sprite.image = belt.frames[belt.frame].clone();
         }
     }
 }
@@ -166,40 +230,6 @@ fn update_plate_visuals(
     }
 }
 
-/// Marks the HUD gold readout so [`update_hud`] can find it.
-#[derive(Component)]
-struct GoldText;
-
-fn setup_hud(mut commands: Commands, asset_server: Res<AssetServer>) {
-    commands.spawn((
-        Text::new("Gold: 0"),
-        TextFont {
-            font: asset_server.load("fonts/unifont-16.0.03.otf").into(),
-            font_size: FontSize::Px(24.0),
-            ..default()
-        },
-        TextColor(Color::srgb(0.95, 0.85, 0.2)),
-        Node {
-            position_type: PositionType::Absolute,
-            top: Val::Px(8.0),
-            left: Val::Px(8.0),
-            ..default()
-        },
-        // The readout sits over the play area; never let it eat clicks.
-        Pickable::IGNORE,
-        GoldText,
-    ));
-}
-
-fn update_hud(gold: Res<Gold>, mut text: Query<&mut Text, With<GoldText>>) {
-    if !gold.is_changed() {
-        return;
-    }
-    for mut t in &mut text {
-        t.0 = format!("Gold: {}", gold.0.floor() as u64);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,7 +239,6 @@ mod tests {
     /// observable after a single `update()`.
     fn test_app() -> App {
         let mut app = App::new();
-        app.init_resource::<Gold>();
         let mut time = Time::<()>::default();
         time.advance_by(Duration::from_secs_f32(1.0));
         app.insert_resource(time);
@@ -278,19 +307,47 @@ mod tests {
     }
 
     #[test]
-    fn pet_on_treadmill_earns_gold() {
+    fn pet_on_treadmill_earns_gold_and_hops_on() {
         let mut app = test_app();
         let pet_e = app
             .world_mut()
             .spawn((Transform::from_xyz(0.0, 0.0, 0.0), RoomId(0), pet(5.0), PetActivity::default()))
             .id();
-        app.world_mut()
-            .spawn((Transform::from_xyz(5.0, 0.0, 0.0), RoomId(0), Treadmill));
+        let mill = app
+            .world_mut()
+            .spawn((Transform::from_xyz(5.0, 0.0, 0.0), RoomId(0), Treadmill::default()))
+            .id();
         app.add_systems(Update, pet_behavior);
         app.update();
 
-        assert!(app.world().resource::<Gold>().0 > 0.0, "no gold earned");
+        let treadmill = app.world().get::<Treadmill>(mill).unwrap();
+        assert!((treadmill.pending - GOLD_PER_SEC).abs() < 1e-4, "gold not accrued: {treadmill:?}");
+        assert!(treadmill.in_use);
         assert_eq!(*app.world().get::<PetActivity>(pet_e).unwrap(), PetActivity::Running);
+        // 1s at HOP_ON_SPEED easily covers the 5px to the belt spot.
+        let x = app.world().get::<Transform>(pet_e).unwrap().translation.x;
+        assert_eq!(x, 5.0, "pet did not step onto the belt");
+    }
+
+    #[test]
+    fn pet_walking_off_treadmill_is_not_pulled_back() {
+        let mut app = test_app();
+        let pet_e = app
+            .world_mut()
+            .spawn((
+                Transform::from_xyz(0.0, 0.0, 0.0),
+                RoomId(0),
+                pet(5.0),
+                PetActivity::default(),
+                NavigationDestination(Some(Vec2::new(-100.0, 0.0))),
+            ))
+            .id();
+        app.world_mut()
+            .spawn((Transform::from_xyz(5.0, 0.0, 0.0), RoomId(0), Treadmill::default()));
+        app.add_systems(Update, pet_behavior);
+        app.update();
+
+        assert_eq!(app.world().get::<Transform>(pet_e).unwrap().translation.x, 0.0);
     }
 
     #[test]
@@ -308,7 +365,7 @@ mod tests {
         };
         // Both are being dragged right past the pet.
         app.world_mut()
-            .spawn((Transform::from_xyz(3.0, 0.0, 0.0), RoomId(0), Treadmill, carried()));
+            .spawn((Transform::from_xyz(3.0, 0.0, 0.0), RoomId(0), Treadmill::default(), carried()));
         let plate_e = app
             .world_mut()
             .spawn((Transform::from_xyz(3.0, 0.0, 0.0), RoomId(0), Plate { food: 4.0 }, carried()))
@@ -317,7 +374,8 @@ mod tests {
         app.update();
 
         assert_eq!(*app.world().get::<PetActivity>(pet_e).unwrap(), PetActivity::Idle);
-        assert_eq!(app.world().resource::<Gold>().0, 0.0, "earned gold from a held treadmill");
+        let pending: f32 = app.world_mut().query::<&Treadmill>().iter(app.world()).map(|t| t.pending).sum();
+        assert_eq!(pending, 0.0, "earned gold from a held treadmill");
         assert_eq!(app.world().get::<Plate>(plate_e).unwrap().food, 4.0, "ate from a held plate");
     }
 
@@ -334,7 +392,7 @@ mod tests {
             .spawn((Transform::from_xyz(3.0, 0.0, 0.0), RoomId(0), Plate { food: 4.0 }))
             .id();
         app.world_mut()
-            .spawn((Transform::from_xyz(3.0, 0.0, 0.0), RoomId(0), Treadmill));
+            .spawn((Transform::from_xyz(3.0, 0.0, 0.0), RoomId(0), Treadmill::default()));
         app.add_systems(Update, pet_behavior);
         app.update();
 
