@@ -2,7 +2,12 @@
 //! door links; the solver nudges them so linked doors sit close together while
 //! no two room rectangles (grown by a margin) overlap. It is deterministic —
 //! fixed iteration order, no randomness — so the same inputs always produce the
-//! same layout, which is what lets saved room positions stay meaningful.
+//! same layout every launch, so rooms are always found where they were.
+//!
+//! The solver only relaxes; where it starts matters. [`place_tree`] gives it a
+//! good start by walking the door links outward from the first room and setting
+//! each newly reached room on the far side of its door (a back-wall door leads
+//! up, a left-wall door left, ...), so a house reads the way its doors say.
 
 use bevy::prelude::*;
 use std::collections::HashMap;
@@ -17,12 +22,51 @@ pub struct LayoutNode {
 }
 
 /// A door link: the two `(room, local anchor)` endpoints the solver tries to
-/// bring together.
+/// bring together. `a_out` is the direction from room `a` through the door
+/// (unit axis, e.g. `Vec2::NEG_X` for a door in its left wall).
 pub struct LayoutLink {
     pub a: RoomId,
     pub a_anchor: Vec2,
     pub b: RoomId,
     pub b_anchor: Vec2,
+    pub a_out: Vec2,
+}
+
+/// Seeds room centres: the first node stays put, and every room reachable
+/// through door links is placed, breadth first, so that its door anchor sits
+/// `margin` past the anchor of the door it was reached through, in that
+/// door's direction. Rooms the links don't reach keep their centres.
+pub fn place_tree(nodes: &mut [LayoutNode], links: &[LayoutLink], margin: f32) {
+    let index: HashMap<RoomId, usize> =
+        nodes.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
+    let mut placed = vec![false; nodes.len()];
+    let mut queue = std::collections::VecDeque::new();
+    if !nodes.is_empty() {
+        placed[0] = true;
+        queue.push_back(0);
+    }
+    while let Some(i) = queue.pop_front() {
+        let id = nodes[i].id;
+        for link in links {
+            // Walk the link from whichever end this room is.
+            let (from_anchor, to, to_anchor, out) = if link.a == id {
+                (link.a_anchor, link.b, link.b_anchor, link.a_out)
+            } else if link.b == id {
+                (link.b_anchor, link.a, link.a_anchor, -link.a_out)
+            } else {
+                continue;
+            };
+            let Some(&j) = index.get(&to) else {
+                continue;
+            };
+            if placed[j] {
+                continue;
+            }
+            nodes[j].center = nodes[i].center + from_anchor + out * margin - to_anchor;
+            placed[j] = true;
+            queue.push_back(j);
+        }
+    }
 }
 
 /// Relaxes `nodes` in place. `margin` is the gap kept between rooms; `iterations`
@@ -116,6 +160,7 @@ mod tests {
             a_anchor: Vec2::new(50.0, 0.0),
             b: RoomId(1),
             b_anchor: Vec2::new(-50.0, 0.0),
+            a_out: Vec2::X,
         }];
         solve(&mut nodes, &links, 8.0, 600);
         let aw = nodes[0].center + Vec2::new(50.0, 0.0);
@@ -134,6 +179,7 @@ mod tests {
             a_anchor: Vec2::ZERO,
             b: RoomId(1),
             b_anchor: Vec2::ZERO,
+            a_out: Vec2::X,
         }];
         let mut a = make();
         let mut b = make();
@@ -142,5 +188,32 @@ mod tests {
         for (x, y) in a.iter().zip(b.iter()) {
             assert_eq!(x.center, y.center);
         }
+    }
+
+    #[test]
+    fn place_tree_follows_door_directions() {
+        // 0 has a door up to 1 (its top edge to 1's bottom edge) and 1 a door
+        // right to 2, reached from 1's side.
+        let mut nodes = vec![node(0, 0.0, 0.0), node(1, 0.0, 0.0), node(2, 0.0, 0.0)];
+        let links = [
+            LayoutLink {
+                a: RoomId(0),
+                a_anchor: Vec2::new(10.0, 50.0),
+                b: RoomId(1),
+                b_anchor: Vec2::new(0.0, -50.0),
+                a_out: Vec2::Y,
+            },
+            LayoutLink {
+                a: RoomId(2),
+                a_anchor: Vec2::new(-50.0, 0.0),
+                b: RoomId(1),
+                b_anchor: Vec2::new(50.0, 0.0),
+                a_out: Vec2::NEG_X,
+            },
+        ];
+        place_tree(&mut nodes, &links, 8.0);
+        assert_eq!(nodes[0].center, Vec2::ZERO);
+        assert_eq!(nodes[1].center, Vec2::new(10.0, 108.0));
+        assert_eq!(nodes[2].center, Vec2::new(118.0, 108.0));
     }
 }

@@ -85,7 +85,7 @@ impl Plugin for GoldPlugin {
                     coin_flight,
                     spin_coins,
                     fade_glows,
-                    (hud_pulse, update_hud),
+                    (hud_pulse, update_hud, update_readouts),
                 )
                     .chain(),
             );
@@ -475,6 +475,17 @@ fn collect(
     }
 }
 
+/// A burst of light: a big golden flash with sparkles flying out of it, at a
+/// world point. `size` scales it.
+pub fn burst(commands: &mut Commands, art: &CoinArt, at: Vec2, size: f32) {
+    spawn_glow(commands, &art.glow, at, FLASH, 0.6, (0.8 * size, 3.0 * size), Vec2::ZERO);
+    for i in 0..12 {
+        let angle = i as f32 / 12.0 * 2.0 * PI;
+        let speed = (45.0 + 20.0 * (i % 3) as f32) * size;
+        spawn_glow(commands, &art.sparkle, at, Color::WHITE, 0.6, (1.3, 0.3), Vec2::from_angle(angle) * speed);
+    }
+}
+
 fn spawn_glow(
     commands: &mut Commands,
     image: &Handle<Image>,
@@ -625,6 +636,114 @@ fn update_hud(gold: Res<Gold>, mut text: Query<&mut Text, With<GoldText>>) {
     for mut t in &mut text {
         t.0 = format!("{}", gold.0.floor() as u64);
     }
+}
+
+/// A screen on a wall that shows the player's [`Gold`] in lit digits. Its
+/// image is drawn by [`update_readouts`] whenever the amount changes.
+#[derive(Component, Default)]
+pub struct GoldReadout {
+    shown: Option<u64>,
+}
+
+/// Size of the readout art.
+pub const READOUT_SIZE: UVec2 = UVec2::new(39, 13);
+const READOUT_DIGITS: usize = 6;
+
+/// A gold readout at `pos` (parent-local), on a wall.
+pub fn gold_readout(pos: Vec2) -> impl Bundle {
+    // Just in front of the wall, behind doors.
+    (Sprite::default(), Transform::from_translation(pos.extend(0.15)), GoldReadout::default())
+}
+
+fn update_readouts(
+    gold: Res<Gold>,
+    mut images: ResMut<Assets<Image>>,
+    mut readouts: Query<(&mut GoldReadout, &mut Sprite)>,
+) {
+    let value = gold.0.max(0.0).floor() as u64;
+    for (mut readout, mut sprite) in &mut readouts {
+        if readout.shown != Some(value) {
+            readout.shown = Some(value);
+            sprite.image = images.add(readout_image(value));
+        }
+    }
+}
+
+/// 3x5 pixel digits, one row per string, `#` lit.
+const DIGITS: [[&str; 5]; 10] = [
+    ["###", "#.#", "#.#", "#.#", "###"],
+    [".#.", "##.", ".#.", ".#.", "###"],
+    ["###", "..#", "###", "#..", "###"],
+    ["###", "..#", "###", "..#", "###"],
+    ["#.#", "#.#", "###", "..#", "..#"],
+    ["###", "#..", "###", "..#", "###"],
+    ["###", "#..", "###", "#.#", "###"],
+    ["###", "..#", "..#", "..#", "..#"],
+    ["###", "#.#", "###", "#.#", "###"],
+    ["###", "#.#", "###", "..#", "###"],
+];
+/// The coin icon: `o` rim, `#` face, `*` glint.
+const COIN_GLYPH: [&str; 5] = [".ooo.", "o*##o", "o###o", "o###o", ".ooo."];
+
+/// The readout art: a framed dark screen with a coin and `value` in amber
+/// digits over the faint unlit "8"s of a segment display.
+pub fn readout_image(value: u64) -> Image {
+    use bevy::asset::RenderAssetUsages;
+    use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+    let (w, h) = (READOUT_SIZE.x as usize, READOUT_SIZE.y as usize);
+    let mut px = vec![[0u8; 4]; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let edge = x == 0 || y == 0 || x == w - 1 || y == h - 1;
+            let bevel = x == 1 || y == 1 || x == w - 2 || y == h - 2;
+            px[y * w + x] = if edge {
+                [96, 92, 100, 255]
+            } else if bevel {
+                [150, 146, 156, 255]
+            } else {
+                [36, 30, 40, 255]
+            };
+        }
+    }
+    // Content starts inside the frame with a 2px margin.
+    let (ox, oy) = (4, 4);
+    for (y, row) in COIN_GLYPH.iter().enumerate() {
+        for (x, c) in row.chars().enumerate() {
+            let color = match c {
+                'o' => [214, 146, 30, 255],
+                '#' => [255, 206, 64, 255],
+                '*' => [255, 248, 200, 255],
+                _ => continue,
+            };
+            px[(oy + y) * w + ox + x] = color;
+        }
+    }
+    let text = value.min(10u64.pow(READOUT_DIGITS as u32) - 1).to_string();
+    let first = READOUT_DIGITS - text.len();
+    let digits_x = ox + 5 + 3;
+    for slot in 0..READOUT_DIGITS {
+        let lit = slot.checked_sub(first).and_then(|i| text.as_bytes().get(i)).map(|b| (b - b'0') as usize);
+        for y in 0..5 {
+            for x in 0..3 {
+                let on = |d: usize| DIGITS[d][y].as_bytes()[x] == b'#';
+                let color = if lit.is_some_and(on) {
+                    [255, 196, 60, 255]
+                } else if on(8) {
+                    [62, 50, 44, 255]
+                } else {
+                    continue;
+                };
+                px[(oy + y) * w + digits_x + slot * 4 + x] = color;
+            }
+        }
+    }
+    Image::new(
+        Extent3d { width: w as u32, height: h as u32, depth_or_array_layers: 1 },
+        TextureDimension::D2,
+        px.concat(),
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::all(),
+    )
 }
 
 #[cfg(test)]

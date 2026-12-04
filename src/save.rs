@@ -1,11 +1,11 @@
 //! Save/load to a RON file.
 //!
 //! The world's static shape (which rooms exist, their art and doors) comes from
-//! the authored [`WorldDefs`] and is rebuilt every launch; the save only records
-//! what is dynamic — where rooms ended up, the focused room, and the pets/items
-//! and their stats. Everything is keyed by the stable [`RoomId`], so adding a
-//! new room or moving an existing one never invalidates an old save: rooms the
-//! save doesn't mention simply keep their solver-assigned position.
+//! the authored [`WorldDefs`] and is rebuilt every launch, and laid out again by
+//! the (deterministic) solver; the save only records what is dynamic — the
+//! focused room, which rooms are unlocked, gold, and the pets/items and their
+//! stats. Everything is keyed by the stable [`RoomId`], so adding a new room
+//! never invalidates an old save.
 //!
 //! Saving and loading are driven by the [`SaveRequest`] / [`LoadRequest`]
 //! events, so they can be triggered by a keypress (F5/F9) or by the automation
@@ -19,11 +19,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::behavior::{PLATE_FOOD, Plate};
 use crate::gold::{Coin, CoinArt, CoinState, Gold, spawn_coin};
-use crate::room::{Room, RoomId, Rooms, WorldDefs, move_room, spawn_rooms};
+use crate::room::{Room, RoomId, Rooms, WorldDefs, spawn_rooms};
+use crate::unlock::UnlockedRooms;
 use crate::virtualpet::VirtualPet;
 use crate::{
-    BaseTint, CarriableKind, CarriedByCursor, FISH_TANK_POS, ROOM_HOME, spawn_character,
-    spawn_item,
+    BaseTint, CarriableKind, CarriedByCursor, FISH_TANK_POS, GYM_TREADMILL_POS, ROOM_GYM, ROOM_HOME,
+    spawn_character, spawn_item,
 };
 
 const SAVE_PATH: &str = "saves/world.ron";
@@ -32,7 +33,17 @@ const SAVE_PATH: &str = "saves/world.ron";
 /// [`migrate`] when read.
 /// - 0: original format (no `version` field).
 /// - 1: the home fish tank is an item, no longer painted into the background.
-const SAVE_VERSION: u32 = 1;
+/// - 2: rooms are locked until bought; the treadmill moved to the new gym.
+const SAVE_VERSION: u32 = 2;
+
+/// The rooms open in saves from before locking (the start room and the
+/// outside), plus what's needed to reach them now: the gym, and the hallway
+/// that leads outside.
+const PRE_LOCK_ROOMS: [u32; 4] = [0, 1, 2, 3];
+
+/// Pets this close to a treadmill were running on it; migration takes them
+/// along when it moves the treadmill.
+const ON_TREADMILL: f32 = 28.0;
 
 /// Fired to write the world to disk.
 #[derive(Event)]
@@ -61,6 +72,12 @@ pub struct SaveData {
     /// Player currency. `#[serde(default)]` keeps pre-economy saves loadable.
     #[serde(default)]
     pub gold: f32,
+    /// Unlocked rooms. Absent in saves from before locking (see [`migrate`]).
+    #[serde(default)]
+    pub unlocked: Vec<u32>,
+    /// Room positions, written by saves before version 2. The layout is solved
+    /// afresh on every load, so these are no longer read or written.
+    #[serde(default, skip_serializing)]
     pub rooms: Vec<RoomSave>,
     pub pets: Vec<PetSave>,
     pub items: Vec<ItemSave>,
@@ -141,6 +158,33 @@ fn migrate(data: &mut SaveData) {
             food: 0.0,
         });
     }
+    if data.version < 2 {
+        data.unlocked = PRE_LOCK_ROOMS.to_vec();
+        // The treadmill (and whoever was running on it) moves from the start
+        // room to the gym.
+        let mut slot = 0.0;
+        for i in 0..data.items.len() {
+            let item = &data.items[i];
+            if item.room != ROOM_HOME.0 || item.kind != CarriableKind::Treadmill {
+                continue;
+            }
+            let (from, to) = (Vec2::from(item.pos), GYM_TREADMILL_POS + Vec2::new(-70.0 * slot, 0.0));
+            slot += 1.0;
+            for pet in data.pets.iter_mut().filter(|p| p.room == ROOM_HOME.0) {
+                let at = Vec2::from(pet.pos);
+                if at.distance(from) <= ON_TREADMILL {
+                    pet.room = ROOM_GYM.0;
+                    pet.pos = (to + at - from).to_array();
+                }
+            }
+            let item = &mut data.items[i];
+            item.room = ROOM_GYM.0;
+            item.pos = to.to_array();
+        }
+        if !data.unlocked.contains(&data.current) {
+            data.current = ROOM_HOME.0;
+        }
+    }
     data.version = SAVE_VERSION;
 }
 
@@ -162,7 +206,7 @@ fn on_save_request(
     _trigger: On<SaveRequest>,
     rooms: Res<Rooms>,
     gold: Res<Gold>,
-    room_q: Query<&Room>,
+    unlocked: Res<UnlockedRooms>,
     pets: Query<(&RoomId, &Transform, &BaseTint, &VirtualPet)>,
     items: Query<(&RoomId, &Transform, &CarriableKind, Option<&Plate>, Option<&CarriedByCursor>)>,
     coins: Query<(&RoomId, &Coin)>,
@@ -173,12 +217,8 @@ fn on_save_request(
         gold: gold.0,
         ..default()
     };
-    for room in &room_q {
-        data.rooms.push(RoomSave {
-            id: room.id.0,
-            center: room.center.to_array(),
-        });
-    }
+    data.unlocked = unlocked.0.iter().map(|id| id.0).collect();
+    data.unlocked.sort_unstable();
     for (id, transform, base, pet) in &pets {
         // Store the authored colour, not the momentary hunger tint.
         let c = base.0.to_srgba();
@@ -226,6 +266,7 @@ fn on_load_request(
     _trigger: On<LoadRequest>,
     mut commands: Commands,
     asset_server: Res<AssetServer>,
+    mut images: ResMut<Assets<Image>>,
     world: Res<WorldDefs>,
     mut rooms: ResMut<Rooms>,
     existing: Query<Entity, With<Room>>,
@@ -244,47 +285,42 @@ fn on_load_request(
             commands.entity(entity).despawn();
         }
     }
-    let mut rebuilt = spawn_rooms(&mut commands, &asset_server, &world.defs, &world.links);
+    let mut rebuilt = spawn_rooms(&mut commands, &asset_server, &mut images, &world.defs, &world.links);
     rebuilt.current = RoomId(data.current);
-    rebuilt.laid_out = true; // positions come from the save, not the solver
     *rooms = rebuilt;
     commands.insert_resource(PendingLoad(data));
     info!("reloading world from {SAVE_PATH}");
 }
 
-/// Applies a [`PendingLoad`] once its rooms exist in the world: positions each
-/// room from the save and respawns the saved pets and items as room children.
+/// Applies a [`PendingLoad`] once its rooms exist in the world: respawns the
+/// saved pets, items and coins as room children (in room-local space, so it
+/// doesn't matter whether the rooms have been laid out yet) and restores gold
+/// and the unlocked rooms.
 fn apply_load(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
     coin_art: Res<CoinArt>,
     pending: Option<Res<PendingLoad>>,
     mut gold: ResMut<Gold>,
-    rooms: Res<Rooms>,
-    mut room_q: Query<(&mut Room, &mut Transform)>,
+    mut unlocked: ResMut<UnlockedRooms>,
+    mut rooms: ResMut<Rooms>,
+    room_q: Query<&Room>,
 ) {
     let Some(pending) = pending else {
         return;
     };
     let data = &pending.0;
 
-    // Wait until every saved room's entity exists and is queryable.
-    let ready = data.rooms.iter().all(|r| {
-        rooms
-            .by_id
-            .get(&RoomId(r.id))
-            .is_some_and(|&e| room_q.get(e).is_ok())
-    });
-    if !ready {
+    // Wait until the room entities exist and are queryable.
+    if rooms.by_id.is_empty() || !rooms.by_id.values().all(|&e| room_q.get(e).is_ok()) {
         return;
     }
 
-    for r in &data.rooms {
-        if let Some(&entity) = rooms.by_id.get(&RoomId(r.id)) {
-            if let Ok((mut room, mut transform)) = room_q.get_mut(entity) {
-                move_room(&mut room, &mut transform, Vec2::from(r.center));
-            }
-        }
+    unlocked.0 = data.unlocked.iter().map(|&id| RoomId(id)).collect();
+    // The start room is always open.
+    unlocked.0.insert(ROOM_HOME);
+    if !unlocked.contains(rooms.current) {
+        rooms.current = ROOM_HOME;
     }
     for p in &data.pets {
         if let Some(&room) = rooms.by_id.get(&RoomId(p.room)) {
@@ -328,6 +364,7 @@ fn apply_load(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ROOM_HALL;
 
     #[test]
     fn save_round_trips_through_ron() {
@@ -335,10 +372,8 @@ mod tests {
             version: SAVE_VERSION,
             current: 1,
             gold: 42.0,
-            rooms: vec![
-                RoomSave { id: 0, center: [10.0, -5.0] },
-                RoomSave { id: 1, center: [300.0, 0.0] },
-            ],
+            unlocked: vec![0, 2],
+            rooms: vec![],
             pets: vec![PetSave {
                 room: 0,
                 pos: [1.0, 2.0],
@@ -384,5 +419,42 @@ mod tests {
         migrate(&mut current);
         assert_eq!(old.items.len(), 1);
         assert!(current.items.is_empty());
+    }
+
+    #[test]
+    fn migration_moves_the_treadmill_and_its_runner_to_the_gym() {
+        let pet = |pos: [f32; 2]| PetSave {
+            room: ROOM_HOME.0,
+            pos,
+            color: [1.0; 4],
+            pet: VirtualPet::new("Pet".to_string()),
+        };
+        // A version-1 save (with room positions, which are ignored now).
+        let mut old = SaveData {
+            version: 1,
+            current: 1,
+            rooms: vec![RoomSave { id: 0, center: [0.0, 0.0] }],
+            pets: vec![pet([40.0, -50.0]), pet([-30.0, -55.0])],
+            items: vec![
+                ItemSave { room: 0, pos: [40.0, -50.0], kind: CarriableKind::Treadmill, food: 0.0 },
+                ItemSave { room: 0, pos: [0.0, -70.0], kind: CarriableKind::Plate, food: 8.0 },
+            ],
+            ..default()
+        };
+        migrate(&mut old);
+        assert_eq!(old.items[0].room, ROOM_GYM.0);
+        assert_eq!(old.items[0].pos, GYM_TREADMILL_POS.to_array());
+        assert_eq!(old.items[1].room, ROOM_HOME.0, "the plate stays home");
+        // The runner went along, standing on it; the other pet stayed.
+        assert_eq!((old.pets[0].room, old.pets[0].pos), (ROOM_GYM.0, GYM_TREADMILL_POS.to_array()));
+        assert_eq!(old.pets[1].room, ROOM_HOME.0);
+        // Everything the player could reach is open, and a way outside.
+        for id in [ROOM_HOME, ROOM_GYM, ROOM_HALL, RoomId(1)] {
+            assert!(old.unlocked.contains(&id.0), "{id:?} locked");
+        }
+        assert_eq!(old.current, 1);
+        // Room positions aren't written any more.
+        let text = ron::ser::to_string(&old).unwrap();
+        assert!(!text.contains("rooms"), "{text}");
     }
 }

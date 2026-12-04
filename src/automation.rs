@@ -6,8 +6,8 @@
 //! runs a scripted [`Action`] list (wait / screenshot / click a door / mouse
 //! moves and presses / save / load / exit) so interactions can be exercised and
 //! captured headlessly via `VP_SCENARIO=<name>`. Input is injected
-//! synthetically — door clicks apply their effect directly, while mouse actions
-//! write the same window cursor position and messages a real mouse produces
+//! synthetically — mouse actions write the same window cursor position and
+//! messages a real mouse produces
 //! (both the typed `CursorMoved` / `MouseButtonInput` that `ButtonInput` reads
 //! and the `WindowEvent` copies that picking reads), so they behave like the
 //! real thing. No OS-level input tools are needed.
@@ -21,6 +21,7 @@ use bevy::render::view::window::screenshot::{Screenshot, save_to_disk};
 use bevy::window::{CursorMoved, WindowEvent};
 
 use crate::CarriableKind;
+use crate::gold::Gold;
 use crate::room::{CameraController, Door, Room, RoomId, Rooms, focus_room};
 use crate::save::{LoadRequest, SaveRequest};
 
@@ -67,8 +68,16 @@ pub enum Action {
     Wait(u32),
     /// Capture a screenshot to `/tmp/vp/<name>.png`.
     Shot(&'static str),
-    /// Focus the room reached by the first door in the given room (a door click).
-    ClickDoor(RoomId),
+    /// Focus a room directly, centred.
+    Focus(RoomId),
+    /// Show or leave the overview of the whole house.
+    Overview(bool),
+    /// Set the player's gold.
+    GiveGold(f32),
+    /// Put the mouse cursor on the door in room `.0` that leads to room `.1`.
+    CursorToDoor(RoomId, RoomId),
+    /// Press and release the left mouse button where the cursor is.
+    Click,
     /// Put the mouse cursor over the first item of this kind, offset (world
     /// units) from the item's position.
     CursorToItem(CarriableKind, Vec2),
@@ -117,8 +126,9 @@ fn run_scenario(
     mut runner: ResMut<ScenarioRunner>,
     mut rooms: ResMut<Rooms>,
     room_q: Query<&Room>,
-    doors: Query<(&Door, &RoomId)>,
+    doors: Query<(&Door, &RoomId, &GlobalTransform)>,
     mut cam: Query<&mut CameraController>,
+    mut gold: ResMut<Gold>,
     mut exit: MessageWriter<AppExit>,
     mut windows: Query<(Entity, &mut Window)>,
     camera: Query<(&Camera, &GlobalTransform)>,
@@ -141,18 +151,44 @@ fn run_scenario(
             runner.wait += 1;
             runner.wait > 4 // give the capture a few frames to flush to disk
         }
-        Action::ClickDoor(room) => {
-            if let Some((door, _)) = doors.iter().find(|(_, id)| **id == room) {
-                let center = rooms
-                    .by_id
-                    .get(&door.target)
-                    .and_then(|e| room_q.get(*e).ok())
-                    .map_or(Vec2::ZERO, |r| r.center);
-                focus_room(&mut rooms, &mut cam, door.target, center + door.target_anchor);
-            } else {
-                warn!("scenario: no door found in room {room:?}");
+        Action::Focus(room) => {
+            match rooms.by_id.get(&room).and_then(|e| room_q.get(*e).ok()).map(|r| r.center) {
+                Some(center) => focus_room(&mut rooms, &mut cam, room, center),
+                None => warn!("scenario: no room {room:?}"),
             }
             true
+        }
+        Action::Overview(on) => {
+            for mut controller in &mut cam {
+                controller.overview = on;
+            }
+            true
+        }
+        Action::GiveGold(amount) => {
+            gold.0 = amount;
+            true
+        }
+        Action::CursorToDoor(room, to) => {
+            match doors.iter().find(|(door, id, _)| **id == room && door.target == to) {
+                Some((_, _, tf)) => move_cursor(tf.translation().truncate(), &mut windows, &camera, &mut input),
+                None => warn!("scenario: no door from {room:?} to {to:?}"),
+            }
+            true
+        }
+        Action::Click => {
+            // Press on the first frame, release on the third.
+            let state = match runner.wait {
+                0 => Some(ButtonState::Pressed),
+                2 => Some(ButtonState::Released),
+                _ => None,
+            };
+            if let (Some(state), Ok((window, _))) = (state, windows.single()) {
+                let event = MouseButtonInput { button: MouseButton::Left, state, window };
+                input.buttons.write(event);
+                input.window.write(WindowEvent::MouseButtonInput(event));
+            }
+            runner.wait += 1;
+            runner.wait > 2
         }
         Action::CursorToItem(kind, offset) => {
             match items.iter().find(|(k, _)| **k == kind) {

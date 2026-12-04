@@ -5,8 +5,10 @@ use bevy::window::WindowResolution;
 use serde::{Deserialize, Serialize};
 
 use crate::room::{
-    CameraController, DoorLink, RoomDef, RoomId, RoomPlugin, Rooms, Wall, WorldDefs, spawn_rooms,
+    CameraController, DoorLink, RoomArt, RoomDef, RoomId, RoomPlugin, Rooms, Wall, WorldDefs,
+    spawn_rooms,
 };
+use crate::roomgen::{RoomShape, RoomStyle, WallPattern};
 use crate::rts::{NavigationDestination, RtsController, RtsPlugin, Selectable};
 use crate::automation::{Action, AutomationActive, ScenarioPlugin, ScreenshotPlugin};
 use crate::behavior::{
@@ -14,9 +16,10 @@ use crate::behavior::{
     seek_food,
 };
 use crate::fish::{FRONT_Z, FishPlugin, fish_bundle};
-use crate::gold::GoldPlugin;
+use crate::gold::{GoldPlugin, READOUT_SIZE, gold_readout};
 use crate::outline::OutlinePlugin;
 use crate::save::SavePlugin;
+use crate::unlock::{UnlockPlugin, UnlockedRooms};
 use crate::virtualpet::VirtualPet;
 
 mod animation;
@@ -27,20 +30,30 @@ mod gold;
 mod layout;
 mod outline;
 mod room;
+mod roomgen;
 mod rts;
 mod save;
 mod stage;
 mod talksim;
+mod unlock;
 mod virtualpet;
 
 /// Stable room ids. Authored as constants so the numbers never shift — adding a
 /// room here can't change an existing one, which keeps saved worlds valid.
 const ROOM_HOME: RoomId = RoomId(0);
 const ROOM_OUTSIDE: RoomId = RoomId(1);
+pub(crate) const ROOM_GYM: RoomId = RoomId(2);
+pub(crate) const ROOM_HALL: RoomId = RoomId(3);
+const ROOM_NOOK: RoomId = RoomId(4);
+const ROOM_DEN: RoomId = RoomId(5);
+const ROOM_PARLOUR: RoomId = RoomId(6);
 
 /// Where the home's fish tank stands (room-local, base of the tank). It used to
 /// be painted into the background; save migration also uses this spot.
 pub(crate) const FISH_TANK_POS: Vec2 = Vec2::new(-6.0, -40.5);
+/// Where the gym's treadmill stands (the runner's spot). Save migration moves
+/// treadmills from the home here.
+pub(crate) const GYM_TREADMILL_POS: Vec2 = Vec2::new(20.0, -50.0);
 
 fn main() {
     let mut app = App::new();
@@ -64,6 +77,7 @@ fn main() {
         GoldPlugin,
         OutlinePlugin,
         FishPlugin,
+        UnlockPlugin,
     ))
     .insert_resource(ClearColor(Color::srgb(0.9, 0.9, 0.9)))
     .insert_resource(Cursor {
@@ -95,23 +109,69 @@ fn main() {
 /// Scripted scenarios for visual verification, e.g. `VP_SCENARIO=rooms`.
 fn scenario(name: &str) -> Vec<Action> {
     match name {
+        // The house: start room, the overview, then up into the hallway
+        // (unlocked with gifted gold), saved and reloaded.
         "rooms" => vec![
             Action::WaitReady,
             Action::Wait(40),
             Action::Shot("01_home"),
-            Action::ClickDoor(ROOM_HOME),
+            Action::Overview(true),
+            Action::Wait(60),
+            Action::Shot("02_overview"),
+            Action::Overview(false),
+            Action::GiveGold(1000.0),
+            Action::CursorToDoor(ROOM_HOME, ROOM_HALL),
+            Action::Click,
+            Action::Wait(50),
+            Action::Shot("03_hall"),
+            Action::CursorToDoor(ROOM_HALL, ROOM_DEN),
+            Action::Click,
+            Action::Wait(50),
+            Action::Shot("04_den"),
+            Action::Focus(ROOM_GYM),
             Action::Wait(40),
-            Action::Shot("02_outside"),
+            Action::Shot("05_gym"),
             Action::Save,
             Action::Wait(10),
             Action::Load,
             Action::Wait(60),
-            Action::Shot("03_loaded"),
-            Action::Wait(15),
+            Action::Shot("06_loaded"),
+            Action::Overview(true),
+            Action::Wait(60),
+            Action::Shot("07_loaded_overview"),
+            Action::Wait(5),
             Action::Exit,
         ],
-        // Home scene exercising the new mechanics: a hungry pet walks to the
-        // plate and eats while another runs the treadmill for gold.
+        // Locked doors: the tooltip over the hallway door, a refused click,
+        // then buying it.
+        "unlock" => vec![
+            Action::WaitReady,
+            Action::Wait(30),
+            Action::CursorToDoor(ROOM_HOME, ROOM_HALL),
+            Action::Wait(4),
+            Action::Shot("70_locked_tooltip"),
+            Action::Click,
+            Action::Wait(3),
+            Action::Shot("71_denied"),
+            Action::Wait(30),
+            Action::GiveGold(64.0),
+            Action::Wait(3),
+            Action::Shot("72_affordable"),
+            Action::Click,
+            Action::Wait(4),
+            Action::Shot("73_unlocking"),
+            Action::Wait(50),
+            Action::Shot("74_in_hall"),
+            Action::CursorToDoor(ROOM_HALL, ROOM_DEN),
+            Action::Wait(4),
+            Action::Shot("75_den_tooltip"),
+            Action::CursorTo(ROOM_HOME, Vec2::new(60.0, 70.0)),
+            Action::Wait(4),
+            Action::Shot("76_dimmed_home_hover"),
+            Action::Wait(5),
+            Action::Exit,
+        ],
+        // Start scene: a hungry pet walks to the plate and eats.
         "economy" => vec![
             Action::WaitReady,
             Action::Wait(90),
@@ -119,40 +179,47 @@ fn scenario(name: &str) -> Vec<Action> {
             Action::Wait(15),
             Action::Exit,
         ],
-        // Go outside through the door, then click the dimmed home to go back.
+        // Go through the door to the gym, then click the dimmed start room to
+        // go back; clicking the locked hallway does nothing.
         "focus" => vec![
             Action::WaitReady,
             Action::Wait(40),
-            Action::ClickDoor(ROOM_HOME),
+            Action::CursorToDoor(ROOM_HOME, ROOM_GYM),
+            Action::Click,
             Action::Wait(40),
-            Action::Shot("30_outside_focused"),
-            Action::CursorTo(ROOM_HOME, Vec2::new(60.0, 0.0)),
-            Action::Wait(3),
-            Action::MouseDown,
-            Action::Wait(2),
-            Action::MouseUp,
+            Action::Shot("30_gym_focused"),
+            // The start room's left edge, showing at the right of the screen.
+            Action::CursorTo(ROOM_HOME, Vec2::new(-120.0, 0.0)),
+            Action::Click,
             Action::Wait(40),
             Action::Shot("31_home_refocused"),
+            // The bottom edge of the hallway, above the start room.
+            Action::CursorTo(ROOM_HALL, Vec2::new(100.0, -56.0)),
+            Action::Click,
+            Action::Wait(40),
+            Action::Shot("32_hall_stays_locked"),
             Action::Wait(5),
             Action::Exit,
         ],
-        // Tama runs and the treadmill flings coins off the back of the belt;
-        // the cursor then sweeps over them and they fly into the HUD.
+        // Tama runs in the gym and the treadmill flings coins off the back of
+        // the belt; the cursor then sweeps over them and they fly into the HUD,
+        // and the wall readout counts them.
         "gold" => vec![
             Action::WaitReady,
+            Action::Focus(ROOM_GYM),
             // Park the cursor on the wall, out of magnet range of the coins.
-            Action::CursorTo(ROOM_HOME, Vec2::new(-100.0, 70.0)),
+            Action::CursorTo(ROOM_GYM, Vec2::new(-90.0, 60.0)),
             Action::Wait(300),
             Action::Shot("40_coins"),
-            Action::CursorTo(ROOM_HOME, Vec2::new(0.0, -52.0)),
+            Action::CursorTo(ROOM_GYM, Vec2::new(-20.0, -52.0)),
             Action::Wait(4),
             Action::Shot("41_collecting"),
             Action::Wait(6),
             Action::Shot("42_flying"),
-            Action::CursorTo(ROOM_HOME, Vec2::new(-25.0, -60.0)),
+            Action::CursorTo(ROOM_GYM, Vec2::new(-45.0, -60.0)),
             Action::Wait(4),
             Action::Shot("43_more"),
-            Action::CursorTo(ROOM_HOME, Vec2::new(-60.0, -75.0)),
+            Action::CursorTo(ROOM_GYM, Vec2::new(-80.0, -65.0)),
             Action::Wait(60),
             Action::Shot("44_banked"),
             Action::Wait(5),
@@ -172,25 +239,28 @@ fn scenario(name: &str) -> Vec<Action> {
             Action::Wait(5),
             Action::Exit,
         ],
-        // Outlines: select Tama, hover the fish tank, then hold the plate.
+        // Outlines: select Tama in the gym, then in the start room hover the
+        // fish tank and hold the plate.
         "outline" => vec![
             Action::WaitReady,
+            Action::Focus(ROOM_GYM),
             Action::Wait(40),
-            Action::CursorTo(ROOM_HOME, Vec2::new(40.0, -25.0)),
-            Action::Wait(3),
-            Action::MouseDown,
-            Action::Wait(2),
-            Action::MouseUp,
+            Action::CursorTo(ROOM_GYM, GYM_TREADMILL_POS + Vec2::new(0.0, 25.0)),
+            Action::Click,
+            Action::Wait(4),
+            Action::Shot("50_selected"),
+            Action::Focus(ROOM_HOME),
+            Action::Wait(40),
             Action::CursorToItem(CarriableKind::FishTank, Vec2::new(10.0, 32.0)),
             Action::Wait(4),
-            Action::Shot("50_selected_and_hover"),
+            Action::Shot("51_hover"),
             Action::CursorToItem(CarriableKind::Plate, Vec2::new(-6.0, 0.0)),
             Action::Wait(3),
             Action::MouseDown,
             Action::Wait(3),
             Action::CursorTo(ROOM_HOME, Vec2::new(-70.0, -60.0)),
             Action::Wait(4),
-            Action::Shot("51_holding_plate"),
+            Action::Shot("52_holding_plate"),
             Action::MouseUp,
             Action::Wait(5),
             Action::Exit,
@@ -200,17 +270,20 @@ fn scenario(name: &str) -> Vec<Action> {
         // snaps back), then set the tank down on the floor.
         "drag" => vec![
             Action::WaitReady,
+            Action::Focus(ROOM_GYM),
             Action::Wait(40),
             Action::Shot("20_before_drag"),
             Action::CursorToItem(CarriableKind::Treadmill, Vec2::new(-10.0, -5.0)),
             Action::Wait(3),
             Action::MouseDown,
             Action::Wait(3),
-            Action::CursorTo(ROOM_HOME, Vec2::new(-90.0, -55.0)),
+            Action::CursorTo(ROOM_GYM, Vec2::new(-60.0, -55.0)),
             Action::Wait(3),
             Action::Shot("21_dragging_treadmill"),
             Action::MouseUp,
             Action::Wait(10),
+            Action::Focus(ROOM_HOME),
+            Action::Wait(40),
             // Grab the tank by its glass, above Pochi's head.
             Action::CursorToItem(CarriableKind::FishTank, Vec2::new(10.0, 32.0)),
             Action::Wait(3),
@@ -299,42 +372,118 @@ impl Hitbox {
     }
 }
 
-/// Authored rooms: art, collision, and the entities each contains.
+/// The painted home's doors (room-local centres of the door sprites, in
+/// `room1.png`): the slanted one in its left wall, and one in its back wall
+/// whose foot is on the line where the back wall meets the floor. Half-pixel
+/// centres keep the art on the room's pixel grid (odd-sized sprites in
+/// even-sized rooms and vice versa).
+const HOME_LEFT_DOOR: Vec2 = Vec2::new(-102.5, -29.0);
+const HOME_BACK_DOOR: Vec2 = Vec2::new(-53.5, -8.0);
+/// The outside's door, in its left wall.
+const OUTSIDE_LEFT_DOOR: Vec2 = Vec2::new(-91.0, -33.5);
+
+/// The generated rooms' shapes.
+fn gym_shape() -> RoomShape {
+    let wall = [228, 236, 240];
+    RoomShape::new(
+        140,
+        100,
+        44,
+        RoomStyle {
+            wall,
+            floor: [190, 204, 198],
+            line: [160, 170, 176],
+            pattern: WallPattern::Stripes(6),
+            wainscot: true,
+        },
+    )
+}
+fn hall_shape() -> RoomShape {
+    RoomShape::new(480, 90, 30, RoomStyle::from_seed(3))
+}
+fn nook_shape() -> RoomShape {
+    RoomShape::new(70, 80, 28, RoomStyle::from_seed(4))
+}
+fn den_shape() -> RoomShape {
+    RoomShape::new(100, 92, 34, RoomStyle::from_seed(5))
+}
+fn parlour_shape() -> RoomShape {
+    RoomShape::new(150, 104, 40, RoomStyle::from_seed(6))
+}
+
+/// Authored rooms: what the player is told about them, their art, and the
+/// entities each contains. The first is where a new game starts and anchors the
+/// layout.
 fn world_rooms() -> Vec<RoomDef> {
+    let generated = |id, name, description, price, shape| RoomDef {
+        id,
+        name,
+        description,
+        price,
+        starts_unlocked: false,
+        art: RoomArt::Generated(shape),
+        populate: None,
+        decorate: None,
+    };
     vec![
         RoomDef {
             id: ROOM_HOME,
-            background: "bg/room1.png",
-            collision: "bg/room1_collision.png",
+            name: "Start",
+            description: "Home sweet home, with the fish tank.",
+            price: 0,
+            starts_unlocked: true,
+            art: RoomArt::Painted { background: "bg/room1.png", collision: "bg/room1_collision.png" },
             populate: Some(populate_home),
+            decorate: None,
         },
         RoomDef {
+            starts_unlocked: true,
+            populate: Some(populate_gym),
+            decorate: Some(decorate_gym),
+            ..generated(ROOM_GYM, "Gym", "Pets run on the treadmill here and earn gold.", 0, gym_shape())
+        },
+        generated(ROOM_HALL, "Hallway", "A long hall with doors to three more rooms.", 50, hall_shape()),
+        generated(ROOM_NOOK, "Nook", "A snug little room. Empty for now.", 100, nook_shape()),
+        generated(ROOM_DEN, "Den", "A comfy, middling room. Empty for now.", 200, den_shape()),
+        generated(ROOM_PARLOUR, "Parlour", "A big, airy room. Empty for now.", 350, parlour_shape()),
+        RoomDef {
             id: ROOM_OUTSIDE,
-            background: "bg/outside.png",
-            collision: "bg/outside_collision.png",
+            name: "Outside",
+            description: "Fresh air, sunshine and Mochi.",
+            price: 500,
+            starts_unlocked: false,
+            art: RoomArt::Painted { background: "bg/outside.png", collision: "bg/outside_collision.png" },
             populate: Some(populate_outside),
+            decorate: None,
         },
     ]
 }
 
-/// Authored door links. Anchors are the room-local centre of the door sprite;
-/// the solver pulls linked doors together, so the home's right-wall door ends up
-/// next to the outside's left-wall door.
-///
-/// Placing a door: the slanted side-wall door's bottom edge runs parallel to the
-/// floor's diagonal edge, so pick its centre to sit just above that line. A
-/// back-wall door's bottom sits on the line where the back wall meets the floor
-/// (in `room1.png` that puts its centre at `y = -8.0`). Half-pixel centres keep the art on the room's
-/// pixel grid (odd-sized sprites in even-sized rooms and vice versa).
+/// Authored door links. The layout puts each pair of linked rooms side by
+/// side the way their doors face: the gym to the left of the start room, the
+/// hallway above it with three rooms along its top, and the outside past the
+/// hallway's right end.
 fn world_links() -> Vec<DoorLink> {
-    vec![DoorLink {
-        a: ROOM_HOME,
-        a_anchor: Vec2::new(102.5, -29.0),
-        a_wall: Wall::Right,
-        b: ROOM_OUTSIDE,
-        b_anchor: Vec2::new(-91.0, -33.5),
-        b_wall: Wall::Left,
-    }]
+    let (gym, hall) = (gym_shape(), hall_shape());
+    let link = |a, a_anchor, a_wall, b, b_anchor, b_wall| DoorLink { a, a_anchor, a_wall, b, b_anchor, b_wall };
+    let mut links = vec![
+        link(ROOM_HOME, HOME_LEFT_DOOR, Wall::Left, ROOM_GYM, gym.right_door(), Wall::Right),
+        // The start room sits under the hallway's right half, beside the gym.
+        link(ROOM_HOME, HOME_BACK_DOOR, Wall::Back, ROOM_HALL, hall.front_door(60.0), Wall::Front),
+        link(ROOM_HALL, hall.right_door(), Wall::Right, ROOM_OUTSIDE, OUTSIDE_LEFT_DOOR, Wall::Left),
+    ];
+    // The three rooms upstairs stand side by side along the hallway, each
+    // over its door.
+    let upstairs = [(ROOM_NOOK, nook_shape()), (ROOM_DEN, den_shape()), (ROOM_PARLOUR, parlour_shape())];
+    let gap = 24.0;
+    let total: f32 = upstairs.iter().map(|(_, s)| s.size().x as f32).sum::<f32>() + gap * 2.0;
+    let mut x = -total / 2.0;
+    for (id, shape) in upstairs {
+        let w = shape.size().x as f32;
+        links.push(link(ROOM_HALL, hall.back_door(x + w / 2.0), Wall::Back, id, shape.front_door(0.0), Wall::Front));
+        x += w + gap;
+    }
+    links
 }
 
 fn populate_home(commands: &mut Commands, asset_server: &AssetServer, room: Entity, id: RoomId) {
@@ -342,20 +491,30 @@ fn populate_home(commands: &mut Commands, asset_server: &AssetServer, room: Enti
     let mut pochi = VirtualPet::new("Pochi".to_string());
     pochi.hunger = 9.0;
     spawn_character(commands, room, asset_server, id, pochi, Vec2::new(-30.0, -55.0), Color::srgb(0.6, 0.8, 1.0));
+    spawn_item(commands, room, asset_server, id, CarriableKind::Plate, Vec2::new(30.0, -65.0), PLATE_FOOD);
+    spawn_item(commands, room, asset_server, id, CarriableKind::FishTank, FISH_TANK_POS, 0.0);
+}
+
+fn populate_gym(commands: &mut Commands, asset_server: &AssetServer, room: Entity, id: RoomId) {
     // Tama stands on the treadmill, running for gold.
-    let treadmill = Vec2::new(40.0, -50.0);
-    spawn_item(commands, room, asset_server, id, CarriableKind::Treadmill, treadmill, 0.0);
+    spawn_item(commands, room, asset_server, id, CarriableKind::Treadmill, GYM_TREADMILL_POS, 0.0);
     spawn_character(
         commands,
         room,
         asset_server,
         id,
         VirtualPet::new("Tama".to_string()),
-        treadmill,
+        GYM_TREADMILL_POS,
         Color::srgb(1.0, 0.8, 0.6),
     );
-    spawn_item(commands, room, asset_server, id, CarriableKind::Plate, Vec2::new(0.0, -70.0), PLATE_FOOD);
-    spawn_item(commands, room, asset_server, id, CarriableKind::FishTank, FISH_TANK_POS, 0.0);
+}
+
+/// The gym's gold readout, high on the middle of its back wall.
+fn decorate_gym(commands: &mut Commands, _: &AssetServer, room: Entity, _: RoomId) {
+    let shape = gym_shape();
+    let left = (shape.size().x - READOUT_SIZE.x) as i32 / 2;
+    let pos = shape.sprite_center(left, 22, READOUT_SIZE);
+    commands.spawn((gold_readout(pos), ChildOf(room)));
 }
 
 fn populate_outside(commands: &mut Commands, asset_server: &AssetServer, room: Entity, id: RoomId) {
@@ -373,21 +532,21 @@ fn populate_outside(commands: &mut Commands, asset_server: &AssetServer, room: E
 fn setup(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
+    mut images: ResMut<Assets<Image>>,
     automation: Option<Res<AutomationActive>>,
 ) {
     let auto = automation.is_some();
 
     commands.spawn((
         Camera2d,
-        CameraController {
-            offset: Vec2::ZERO,
-            scale: 0.5,
-        },
+        CameraController::new(0.5),
+        Transform::from_scale(Vec3::new(0.5, 0.5, 1.0)),
     ));
 
     let defs = world_rooms();
     let links = world_links();
-    let mut rooms = spawn_rooms(&mut commands, &asset_server, &defs, &links);
+    let mut rooms = spawn_rooms(&mut commands, &asset_server, &mut images, &defs, &links);
+    commands.insert_resource(UnlockedRooms::starting(&defs));
 
     // A readable save takes over the world; otherwise start a fresh game by
     // populating each room with its authored entities. Scenario runs always
@@ -401,7 +560,6 @@ fn setup(
     };
     if let Some(data) = loaded {
         rooms.current = RoomId(data.current);
-        rooms.laid_out = true; // positions come from the save, not the solver
         commands.insert_resource(save::PendingLoad(data));
     } else {
         for def in &defs {
