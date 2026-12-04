@@ -358,7 +358,7 @@ fn camera_control(
 /// Clicking a door focuses its target room and glides the camera to the partner
 /// doorway.
 fn door_clicked(
-    press: On<Pointer<Press>>,
+    press: On<PointerPress>,
     doors: Query<&Door>,
     room_q: Query<&Room>,
     mut rooms: ResMut<Rooms>,
@@ -367,7 +367,7 @@ fn door_clicked(
     if press.button != PointerButton::Primary {
         return;
     }
-    let Ok(door) = doors.get(press.event_target()) else {
+    let Ok(door) = doors.get(press.entity) else {
         return;
     };
     rooms.current = door.target;

@@ -174,8 +174,8 @@ fn setup_hud(mut commands: Commands, asset_server: Res<AssetServer>) {
     commands.spawn((
         Text::new("Gold: 0"),
         TextFont {
-            font: asset_server.load("fonts/unifont-16.0.03.otf"),
-            font_size: 24.0,
+            font: asset_server.load("fonts/unifont-16.0.03.otf").into(),
+            font_size: FontSize::Px(24.0),
             ..default()
         },
         TextColor(Color::srgb(0.95, 0.85, 0.2)),

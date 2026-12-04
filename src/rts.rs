@@ -61,7 +61,7 @@ pub fn recolor_on<E: Debug + Clone + Reflect + EntityEvent>(color: Color) -> imp
 /// selection and despawning its indicator. Non-primary buttons and
 /// non-selectable targets are ignored so the current selection sticks.
 fn select_on_press(
-    press: On<Pointer<Press>>,
+    press: On<PointerPress>,
     mut commands: Commands,
     mut controller: ResMut<RtsController>,
     selectable: Query<(), With<Selectable>>,
@@ -71,7 +71,7 @@ fn select_on_press(
     if press.button != PointerButton::Primary {
         return;
     }
-    let target = press.event_target();
+    let target = press.entity;
     if !selectable.contains(target) || controller.selected_entity == Some(target) {
         return;
     }

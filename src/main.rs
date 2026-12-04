@@ -565,7 +565,6 @@ fn textbox(asset_server: &AssetServer) -> impl Bundle + use<> {
         // picking for every sprite behind it.
         Pickable::IGNORE,
         children![(
-            Button,
             Node {
                 width: Val::Percent(80.0),
                 min_width: Val::Px(480.0),
@@ -584,8 +583,8 @@ fn textbox(asset_server: &AssetServer) -> impl Bundle + use<> {
             children![(
                 Text::new("Welcome to VirtualPet!\nゲームが下手ですね。\nありがとうございました"),
                 TextFont {
-                    font: asset_server.load("fonts/unifont-16.0.03.otf"),
-                    font_size: 32.0,
+                    font: asset_server.load("fonts/unifont-16.0.03.otf").into(),
+                    font_size: FontSize::Px(32.0),
                     ..default()
                 },
                 TextColor(Color::srgb(0.1, 0.05, 0.02)),
@@ -661,7 +660,7 @@ const BLOCKED_TINT: Color = Color::srgb(1.0, 0.3, 0.3);
 /// the button is held ([`carry_follow_cursor`]) and set down on release
 /// ([`carry_release`]).
 fn carry_on_press(
-    press: On<Pointer<Press>>,
+    press: On<PointerPress>,
     mut commands: Commands,
     mut cursor: ResMut<Cursor>,
     rooms: Res<Rooms>,
@@ -673,7 +672,7 @@ fn carry_on_press(
     if press.button != PointerButton::Primary || cursor.carrying.is_some() {
         return;
     }
-    let target = press.event_target();
+    let target = press.entity;
     let Ok((carriable, room_id, transform, sprite)) = items.get(target) else {
         return;
     };
