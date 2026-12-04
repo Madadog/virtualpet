@@ -10,7 +10,8 @@
 //! glides the camera to it — once it is unlocked (see [`crate::unlock`]).
 //! Tab toggles an overview of the whole house.
 
-use bevy::picking::hover::Hovered;
+use bevy::input::mouse::AccumulatedMouseScroll;
+use bevy::picking::hover::{HoverMap, Hovered};
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -30,16 +31,26 @@ const OVERVIEW_PAD: f32 = 16.0;
 /// Holding the cursor this close to the window's edge (px) pans the view
 /// across a room that's bigger than it, at `EDGE_PAN_SPEED` screen px/s.
 const EDGE_PAN: f32 = 16.0;
-/// How far past the unlocked rooms the camera may look.
-const REGION_PAD: f32 = 32.0;
+/// How much of the view must still show some open room, along each axis: the
+/// camera may look past a room's edge until only this fraction of the view is
+/// left on it.
+const ROOM_SHOWING: f32 = 0.1;
 const EDGE_PAN_SPEED: f32 = 500.0;
+/// Arrow-key pan speed, in screen px/s.
+const KEY_PAN_SPEED: f32 = 1000.0;
+/// The zoom steps the scroll wheel moves between (world px per screen px);
+/// whole-pixel ratios keep the pixel art crisp.
+pub const ZOOM_STEPS: [f32; 5] = [0.25, 1.0 / 3.0, 0.5, 1.0, 2.0];
+/// A press must move this far (screen px) before it counts as a drag-pan.
+const PAN_THRESHOLD: f32 = 4.0;
 
 pub struct RoomPlugin;
 
 impl Plugin for RoomPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Rooms>()
-            .add_systems(Update, (size_rooms, run_layout, update_dim, camera_control).chain());
+            .init_resource::<CameraDrag>()
+            .add_systems(Update, (size_rooms, run_layout, update_dim, scroll_zoom, drag_pan, camera_control).chain());
     }
 }
 
@@ -463,17 +474,27 @@ fn camera_control(
     room_q: Query<&Room>,
     unlocked: Option<Res<crate::unlock::UnlockedRooms>>,
     windows: Query<&Window>,
+    hover: Option<Res<HoverMap>>,
+    ui: Query<(), With<ComputedNode>>,
     mut cam: Query<(&mut Transform, &mut CameraController, Option<&Camera>)>,
 ) {
+    // Edge scrolling stops while the cursor's on the UI (the inventory runs
+    // along the bottom edge).
+    let on_ui = hover.is_some_and(|h| h.values().flat_map(|hits| hits.keys()).any(|e| ui.contains(*e)));
     let Some(room) = rooms.by_id.get(&rooms.current).and_then(|e| room_q.get(*e).ok()) else {
         return;
     };
-    // The region the camera keeps to: around the unlocked rooms (every room
-    // if nothing's tracking locks), and always the current one.
+    // The rooms the camera keeps to: the unlocked ones (every room if
+    // nothing's tracking locks), and always the current one.
+    let open: Vec<(Vec2, Vec2)> = room_q
+        .iter()
+        .filter(|r| r.id == room.id || unlocked.as_ref().is_none_or(|u| u.contains(r.id)))
+        .map(|r| (r.center, r.half_size))
+        .collect();
     let (mut min, mut max) = (room.center - room.half_size, room.center + room.half_size);
-    for r in room_q.iter().filter(|r| unlocked.as_ref().is_none_or(|u| u.contains(r.id))) {
-        min = min.min(r.center - r.half_size);
-        max = max.max(r.center + r.half_size);
+    for (c, h) in &open {
+        min = min.min(*c - *h);
+        max = max.max(*c + *h);
     }
     for (mut transform, mut controller, camera) in &mut cam {
         if key.just_pressed(KeyCode::Tab) {
@@ -507,7 +528,7 @@ fn camera_control(
             controller.scale = 1.0;
         }
         // Manual pan moves the target centre.
-        let speed = 250.0 * controller.scale;
+        let speed = KEY_PAN_SPEED * controller.scale;
         if key.pressed(KeyCode::ArrowUp) {
             controller.offset.y += speed * time.delta_secs();
         }
@@ -521,25 +542,23 @@ fn camera_control(
             controller.offset.x -= speed * time.delta_secs();
         }
         // Edge scrolling.
-        if let Some((c, size)) = windows.single().ok().and_then(|w| w.cursor_position().map(|c| (c, w.size()))) {
+        if let Some((c, size)) =
+            windows.single().ok().and_then(|w| w.cursor_position().map(|c| (c, w.size()))).filter(|_| !on_ui)
+        {
             let mut dir = Vec2::ZERO;
             dir.x += (c.x > size.x - EDGE_PAN) as i32 as f32 - (c.x < EDGE_PAN) as i32 as f32;
             dir.y += (c.y < EDGE_PAN) as i32 as f32 - (c.y > size.y - EDGE_PAN) as i32 as f32;
             let step = dir * EDGE_PAN_SPEED * controller.scale * time.delta_secs();
             controller.offset += step;
         }
-        // Keep the view on the region around the unlocked rooms: along an axis
-        // where the region is smaller than the view it is centred, otherwise
-        // the view can roam it but not past its edges.
+        // Keep some open room in view: see [`clamp_to_rooms`].
         let view = camera.and_then(|c| c.logical_viewport_size()).unwrap_or(Vec2::new(640.0, 480.0));
         let half_view = view * controller.scale / 2.0;
         if std::mem::take(&mut controller.settle) {
             let slack = (room.half_size - half_view).max(Vec2::ZERO);
             controller.offset = controller.offset.clamp(room.center - slack, room.center + slack);
         }
-        let (center, half) = ((min + max) / 2.0, (max - min) / 2.0 + REGION_PAD);
-        let slack = (half - half_view).max(Vec2::ZERO);
-        controller.offset = controller.offset.clamp(center - slack, center + slack);
+        controller.offset = clamp_to_rooms(controller.offset, half_view, &open);
         // Glide the actual camera toward the (clamped) target, and back to the
         // room zoom after the overview; it snaps onto the zoom once close, so
         // the pixel art ends up crisp.
@@ -551,6 +570,126 @@ fn camera_control(
             scale = controller.scale;
         }
         transform.scale = Vec3::new(scale, scale, 1.0);
+    }
+}
+
+/// The camera centre nearest `offset` from which at least [`ROOM_SHOWING`] of
+/// the view (`half_view` is half its size, in world units), along each axis,
+/// still shows one of the `rooms` (centre, half size) — or all of that room,
+/// if it is smaller than that.
+fn clamp_to_rooms(offset: Vec2, half_view: Vec2, rooms: &[(Vec2, Vec2)]) -> Vec2 {
+    rooms
+        .iter()
+        .map(|&(center, half)| {
+            let keep = (half_view * 2.0 * ROOM_SHOWING).min(half * 2.0);
+            let reach = half + half_view - keep;
+            offset.clamp(center - reach, center + reach)
+        })
+        .min_by(|a, b| a.distance_squared(offset).total_cmp(&b.distance_squared(offset)))
+        .unwrap_or(offset)
+}
+
+/// Whether the pointer is over something that takes a click of its own
+/// (anything pickable but a dimmed room, or the window itself, which picking
+/// reports under everything).
+fn pointer_on_something(hover: &HoverMap, empty: &Query<(), Or<(With<DimOverlay>, With<Window>)>>) -> bool {
+    hover.values().flat_map(|hits| hits.keys()).any(|e| !empty.contains(*e))
+}
+
+/// The scroll wheel steps through [`ZOOM_STEPS`], keeping the point under
+/// the cursor where it is.
+fn scroll_zoom(
+    scroll: Res<AccumulatedMouseScroll>,
+    windows: Query<&Window>,
+    hover: Res<HoverMap>,
+    ui: Query<(), With<ComputedNode>>,
+    mut cam: Query<(&Transform, &mut CameraController)>,
+) {
+    let dir = scroll.delta.y;
+    if dir == 0.0 || hover.values().flat_map(|hits| hits.keys()).any(|e| ui.contains(*e)) {
+        return;
+    }
+    let Some((cursor, size)) = windows.single().ok().and_then(|w| w.cursor_position().map(|c| (c, w.size()))) else {
+        return;
+    };
+    for (transform, mut controller) in &mut cam {
+        let now = transform.scale.x;
+        let target = if controller.overview { now } else { controller.scale };
+        let next = if dir > 0.0 {
+            ZOOM_STEPS.iter().rev().copied().find(|s| *s < target - 1e-3).unwrap_or(ZOOM_STEPS[0])
+        } else {
+            ZOOM_STEPS.iter().copied().find(|s| *s > target + 1e-3).unwrap_or(ZOOM_STEPS[ZOOM_STEPS.len() - 1])
+        };
+        // The cursor's offset from the view's centre, in screen px (y up).
+        let d = (cursor - size / 2.0) * Vec2::new(1.0, -1.0);
+        let under = transform.translation.truncate() + d * now;
+        controller.overview = false;
+        controller.scale = next;
+        controller.offset = under - d * next;
+    }
+}
+
+/// Dragging empty space (or a dimmed room) with the left button, or anything
+/// with the middle one, pans the camera.
+#[derive(Resource, Default)]
+pub struct CameraDrag {
+    /// Screen position of the cursor last frame while a pan may be under way.
+    last: Option<Vec2>,
+    /// Distance moved since the press.
+    moved: f32,
+    /// The current (or just-ended) press became a pan, so its click shouldn't
+    /// count as one.
+    pub panned: bool,
+}
+
+fn drag_pan(
+    mouse: Res<ButtonInput<MouseButton>>,
+    windows: Query<&Window>,
+    hover: Res<HoverMap>,
+    empty: Query<(), Or<(With<DimOverlay>, With<Window>)>>,
+    tool: Option<Res<crate::inventory::Tool>>,
+    carrying: Option<Res<crate::Cursor>>,
+    mut drag: ResMut<CameraDrag>,
+    mut cam: Query<(&mut Transform, &mut CameraController)>,
+) {
+    let Some(cursor) = windows.single().ok().and_then(|w| w.cursor_position()) else {
+        return;
+    };
+    let placing = tool.is_some_and(|t| matches!(t.0, crate::inventory::Item::Food | crate::inventory::Item::Treadmill));
+    let left = mouse.just_pressed(MouseButton::Left)
+        && !placing
+        && !pointer_on_something(&hover, &empty)
+        && carrying.is_none_or(|c| c.carrying.is_none());
+    if mouse.just_pressed(MouseButton::Left) || mouse.just_pressed(MouseButton::Middle) {
+        drag.panned = false;
+        drag.moved = 0.0;
+        drag.last = (left || mouse.just_pressed(MouseButton::Middle)).then_some(cursor);
+    }
+    let Some(last) = drag.last else {
+        return;
+    };
+    if !mouse.pressed(MouseButton::Left) && !mouse.pressed(MouseButton::Middle) {
+        drag.last = None;
+        return;
+    }
+    let delta = cursor - last;
+    drag.last = Some(cursor);
+    drag.moved += delta.length();
+    if drag.moved < PAN_THRESHOLD {
+        return;
+    }
+    drag.panned = true;
+    for (mut transform, mut controller) in &mut cam {
+        // Grab the world: it follows the cursor exactly.
+        let step = delta * Vec2::new(-1.0, 1.0) * transform.scale.x;
+        if controller.overview {
+            controller.overview = false;
+            controller.scale = transform.scale.x;
+            controller.offset = transform.translation.truncate();
+        }
+        controller.offset += step;
+        transform.translation.x += step.x;
+        transform.translation.y += step.y;
     }
 }
 
@@ -611,17 +750,24 @@ mod tests {
             .id();
         app.add_systems(Update, camera_control);
         app.update();
-        // The view (640 wide without a window) goes no further left than the
-        // open start room plus padding, not out to the locked one.
+        // The view (640 wide without a window) goes no further left than
+        // leaves a tenth of it on the open start room, not out to the locked one.
         let half_view = 320.0;
+        let keep = 640.0 * ROOM_SHOWING;
         let left = app.world().get::<CameraController>(cam).unwrap().offset.x - half_view;
-        assert_eq!(left, -100.0 - REGION_PAD);
+        assert_eq!(left, -100.0 - 640.0 + keep);
 
         // Far to the right: as far as the open room there.
         app.world_mut().get_mut::<CameraController>(cam).unwrap().offset.x = 5000.0;
         app.update();
         let right = app.world().get::<CameraController>(cam).unwrap().offset.x + half_view;
-        assert_eq!(right, 1100.0 + REGION_PAD);
+        assert_eq!(right, 1100.0 + 640.0 - keep);
+
+        // Between the two open rooms, over nothing: back onto the nearer one.
+        app.world_mut().get_mut::<CameraController>(cam).unwrap().offset = Vec2::new(480.0, 0.0);
+        app.update();
+        let x = app.world().get::<CameraController>(cam).unwrap().offset.x;
+        assert_eq!(x, 100.0 + half_view - keep);
     }
 
     #[test]

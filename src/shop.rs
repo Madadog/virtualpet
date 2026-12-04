@@ -51,13 +51,14 @@ const TIP_NAME: Color = Color::srgb(1.0, 0.86, 0.3);
 const TIP_TEXT: Color = Color::srgb(0.93, 0.9, 0.85);
 const TIP_OK: Color = Color::srgb(0.55, 0.95, 0.5);
 const TIP_NO: Color = Color::srgb(1.0, 0.45, 0.4);
-const TIP_OFFSET: Vec2 = Vec2::new(14.0, 18.0);
 
 /// The price of one, in gold.
 pub fn price(item: Item) -> u32 {
     match item {
         Item::Food => 5,
         Item::Treadmill => 100,
+        Item::Plate => 2,
+        Item::FishTank => 150,
         Item::Gear(g) => match g.kind.slot() {
             GearSlot::Hat => 30,
             GearSlot::Melee => 40,
@@ -259,6 +260,8 @@ fn buy_on_press(
     mut refused: ResMut<Refused>,
     assets: Res<AssetServer>,
     art: Res<CoinArt>,
+    mut flights: MessageWriter<crate::inventory::ItemFlight>,
+    windows: Query<&Window>,
 ) {
     if press.button != PointerButton::Primary {
         return;
@@ -278,7 +281,10 @@ fn buy_on_press(
         return;
     }
     gold.0 -= price(item) as f32;
-    inv.add(item, 1);
+    // It flies off the shelf into its slot.
+    if let (Some(slot), Some(from)) = (inv.put(item, 1, None), windows.single().ok().and_then(|w| w.cursor_position())) {
+        flights.write(crate::inventory::ItemFlight { item, from, slot });
+    }
     burst(&mut commands, &art, tf.translation().truncate(), 0.5);
     play(&mut commands, &assets, "sfx/confirm.ogg");
     info!("bought a {}", item.name());
@@ -374,13 +380,7 @@ fn update_tooltip(
         c.set_if_neq(TextColor(color));
     }
     let size = computed.size() * computed.inverse_scale_factor();
-    let mut pos = cursor + TIP_OFFSET;
-    if pos.x + size.x > window.x {
-        pos.x = cursor.x - TIP_OFFSET.x - size.x;
-    }
-    if pos.y + size.y > window.y {
-        pos.y = cursor.y - TIP_OFFSET.y - size.y;
-    }
+    let pos = crate::tooltip::place(cursor, size, window);
     let shake = if refused.0 > 0.0 { (refused.0 * 60.0).sin() * 3.0 } else { 0.0 };
     node.display = Display::Flex;
     node.left = Val::Px((pos.x + shake).round());

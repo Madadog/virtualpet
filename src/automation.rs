@@ -15,7 +15,8 @@
 use std::fs;
 
 use bevy::input::ButtonState;
-use bevy::input::mouse::MouseButtonInput;
+use bevy::input::mouse::{MouseButtonInput, MouseScrollUnit, MouseWheel};
+use bevy::input::touch::TouchPhase;
 use bevy::prelude::*;
 use bevy::render::view::window::screenshot::{Screenshot, save_to_disk};
 use bevy::window::{CursorMoved, WindowEvent};
@@ -84,6 +85,12 @@ pub enum Action {
     CursorToDoor(RoomId, RoomId),
     /// Press and release the left mouse button where the cursor is.
     Click,
+    /// Coins worth this much spilling onto the floor of a room (room-local).
+    SpillCoins(RoomId, Vec2, f32),
+    /// Right-click: the selected pet goes there.
+    RightClick,
+    /// One notch of the scroll wheel: up (positive) zooms in.
+    Scroll(f32),
     /// Put the mouse cursor over the first item of this kind, offset (world
     /// units) from the item's position.
     CursorToItem(CarriableKind, Vec2),
@@ -228,7 +235,13 @@ fn run_scenario(
         }
         Action::PetHealth(name, health) => {
             match pets.iter_mut().find(|(p, _)| p.name == name) {
-                Some((mut p, _)) => p.health = health,
+                Some((mut p, _)) => {
+                    p.health = health;
+                    // Dead means dead: no healing it back up on a full stomach.
+                    if health <= 0.0 {
+                        p.energy = 0.0;
+                    }
+                }
                 None => warn!("scenario: no pet {name}"),
             }
             true
@@ -244,7 +257,8 @@ fn run_scenario(
             }
             true
         }
-        Action::Click => {
+        Action::Click | Action::RightClick => {
+            let button = if matches!(action, Action::Click) { MouseButton::Left } else { MouseButton::Right };
             // Press on the first frame, release on the third.
             let state = match runner.wait {
                 0 => Some(ButtonState::Pressed),
@@ -252,12 +266,20 @@ fn run_scenario(
                 _ => None,
             };
             if let (Some(state), Ok((window, _))) = (state, windows.single()) {
-                let event = MouseButtonInput { button: MouseButton::Left, state, window };
+                let event = MouseButtonInput { button, state, window };
                 input.buttons.write(event);
                 input.window.write(WindowEvent::MouseButtonInput(event));
             }
             runner.wait += 1;
             runner.wait > 2
+        }
+        Action::Scroll(y) => {
+            if let Ok((window, _)) = windows.single() {
+                let event = MouseWheel { unit: MouseScrollUnit::Line, x: 0.0, y, window, phase: TouchPhase::Moved };
+                input.wheel.write(event);
+                input.window.write(WindowEvent::MouseWheel(event));
+            }
+            true
         }
         Action::CursorToItem(kind, offset) => {
             match items.iter().find(|(k, ..)| **k == kind) {
@@ -300,6 +322,21 @@ fn run_scenario(
         Action::CursorToGrip => {
             if let Ok((tf, node)) = grip.single() {
                 set_cursor(tf.translation * node.inverse_scale_factor(), &mut windows, &mut input);
+            }
+            true
+        }
+        Action::SpillCoins(room, at, value) => {
+            match rooms.by_id.get(&room) {
+                Some(&e) => crate::habits::spill_hoard(
+                    &mut commands,
+                    &world.coin_art,
+                    &mut world.coin_rng,
+                    e,
+                    room,
+                    at,
+                    value,
+                ),
+                None => warn!("scenario: no room {room:?}"),
             }
             true
         }
@@ -388,6 +425,8 @@ struct ScenarioWorld<'w, 's> {
     gold: ResMut<'w, Gold>,
     unlocked: ResMut<'w, UnlockedRooms>,
     defs: Res<'w, WorldDefs>,
+    coin_art: Res<'w, crate::gold::CoinArt>,
+    coin_rng: ResMut<'w, crate::gold::CoinRng>,
 }
 
 /// Where synthetic mouse input is written: the typed messages and the
@@ -396,6 +435,7 @@ struct ScenarioWorld<'w, 's> {
 struct MouseWriters<'w> {
     moved: MessageWriter<'w, CursorMoved>,
     buttons: MessageWriter<'w, MouseButtonInput>,
+    wheel: MessageWriter<'w, MouseWheel>,
     window: MessageWriter<'w, WindowEvent>,
 }
 

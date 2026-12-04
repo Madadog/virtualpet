@@ -9,7 +9,7 @@ use crate::room::{
     spawn_rooms,
 };
 use crate::roomgen::{RoomShape, RoomStyle, WallPattern};
-use crate::rts::{NavigationDestination, RtsController, RtsPlugin, Selectable};
+use crate::rts::{NavigationDestination, RtsPlugin, Selectable, SelectionIndicator};
 use crate::automation::{Action, AutomationActive, ScenarioPlugin, ScreenshotPlugin};
 use crate::behavior::{
     BeltFrames, EconomyPlugin, FoodPellets, PLATE_FOOD, PetActivity, Plate, Treadmill, pet_behavior,
@@ -31,6 +31,7 @@ mod equip;
 mod fish;
 mod gear;
 mod gold;
+mod habits;
 mod layout;
 mod outline;
 mod room;
@@ -43,6 +44,8 @@ mod petcard;
 mod shop;
 mod talksim;
 mod tools;
+mod travel;
+mod tooltip;
 mod tower;
 mod unlock;
 mod virtualpet;
@@ -95,14 +98,14 @@ fn main() {
         shop::ShopPlugin,
         petcard::PetCardPlugin,
     ))
-    .add_plugins((tower::TowerPlugin, equip::EquipPlugin))
+    .add_plugins((tower::TowerPlugin, equip::EquipPlugin, travel::TravelPlugin, habits::HabitsPlugin))
     .insert_resource(ClearColor(Color::srgb(0.9, 0.9, 0.9)))
     .insert_resource(Cursor {
         carrying: None,
         max_weight: 5,
     })
     .add_systems(Startup, setup)
-    .add_systems(Update, (handle_click, (carry_follow_cursor, carry_release).chain()))
+    .add_systems(Update, (dismiss_welcome, (carry_follow_cursor, carry_release).chain()))
     .add_systems(
         FixedUpdate,
         // seek_food sets destinations; movement consumes them; pet_behavior then
@@ -111,7 +114,6 @@ fn main() {
             .chain()
             .after(tower::TowerSet),
     )
-    .add_observer(testevent)
     .add_observer(carry_on_press);
 
     // `VP_SCENARIO=<name>` runs a scripted scenario (screenshots to /tmp/vp) then exits.
@@ -333,9 +335,6 @@ fn scenario(name: &str) -> Vec<Action> {
             Action::Wait(60),
             Action::Shot("02_overview"),
             Action::Overview(false),
-            Action::Focus(floor(1)),
-            Action::Wait(40),
-            Action::Shot("03_floor1_waiting"),
             Action::Focus(ROOM_HOME),
             Action::Wait(30),
             Action::CursorToPet("Pochi", Vec2::new(0.0, 20.0)),
@@ -717,9 +716,135 @@ fn scenario(name: &str) -> Vec<Action> {
             Action::Wait(5),
             Action::Exit,
         ],
+        // Right-click travel: Pochi walks from home through the hall to the
+        // garden, door by door.
+        "travel" => vec![
+            Action::WaitReady,
+            Action::UnlockAll,
+            Action::Focus(ROOM_HOME),
+            Action::Wait(40),
+            Action::CursorToPet("Pochi", Vec2::new(0.0, 20.0)),
+            Action::Wait(2),
+            Action::Click,
+            Action::Wait(4),
+            Action::Overview(true),
+            Action::Wait(60),
+            Action::CursorTo(ROOM_OUTSIDE, Vec2::new(40.0, -70.0)),
+            Action::Wait(2),
+            Action::RightClick,
+            Action::Wait(90),
+            Action::Shot("01_to_back_door"),
+            Action::Wait(150),
+            Action::Shot("02_crossing_hall"),
+            Action::Wait(300),
+            Action::Shot("03_in_garden"),
+            Action::Exit,
+        ],
+        // Habits: Pochi piles empty plates; Mochi throws hers (one shard is
+        // swept up), pockets coins while the camera's away, and drops them
+        // when she dies, leaving her remains.
+        "habits" => vec![
+            Action::WaitReady,
+            Action::UnlockAll,
+            Action::GiveItem(Item::Plate),
+            Action::GiveItem(Item::Plate),
+            Action::GiveItem(Item::Plate),
+            Action::Focus(ROOM_HOME),
+            Action::Wait(40),
+            Action::SelectSlot(3),
+            Action::CursorTo(ROOM_HOME, Vec2::new(-60.0, -60.0)),
+            Action::Wait(2),
+            Action::Click,
+            Action::CursorTo(ROOM_HOME, Vec2::new(80.0, -40.0)),
+            Action::Wait(2),
+            Action::Click,
+            Action::SelectSlot(0),
+            Action::Wait(20),
+            Action::Shot("01_plates_down"),
+            Action::Wait(120),
+            Action::Shot("02_pochi_tidying"),
+            Action::Wait(240),
+            Action::Shot("03_piled"),
+            Action::Focus(ROOM_OUTSIDE),
+            Action::Wait(40),
+            Action::SelectSlot(3),
+            Action::CursorTo(ROOM_OUTSIDE, Vec2::new(-70.0, -75.0)),
+            Action::Wait(2),
+            Action::Click,
+            Action::SelectSlot(0),
+            Action::Wait(40),
+            Action::Shot("04_mochi_fetching"),
+            Action::Wait(52),
+            Action::Shot("05_thrown"),
+            Action::Wait(60),
+            Action::Shot("06_shards"),
+            Action::CursorToItemIn(ROOM_OUTSIDE, CarriableKind::Shard, Vec2::ZERO),
+            Action::Wait(2),
+            Action::Click,
+            Action::Wait(10),
+            Action::Shot("07_one_swept"),
+            // Out of the way of the cursor's magnet.
+            Action::CursorToScreen(Vec2::new(620.0, 60.0)),
+            Action::Wait(2),
+            Action::SpillCoins(ROOM_OUTSIDE, Vec2::new(-50.0, -70.0), 20.0),
+            Action::Wait(90),
+            Action::Shot("08_coins"),
+            Action::Focus(ROOM_HOME),
+            Action::Wait(400),
+            Action::Focus(ROOM_OUTSIDE),
+            Action::Wait(40),
+            Action::Shot("09_coins_pocketed"),
+            Action::PetHealth("Mochi", 0.0),
+            Action::Wait(30),
+            Action::Shot("10_mochi_died"),
+            Action::Focus(ROOM_HOME),
+            Action::Wait(300),
+            Action::Shot("11_mochi_back"),
+            Action::Save,
+            Action::Wait(5),
+            Action::Load,
+            Action::Wait(30),
+            Action::Focus(ROOM_OUTSIDE),
+            Action::Wait(40),
+            Action::Shot("12_reloaded"),
+            Action::Exit,
+        ],
+        // Scroll zoom about the cursor, and dragging empty floor to pan.
+        "camera" => vec![
+            Action::WaitReady,
+            Action::Focus(ROOM_HOME),
+            Action::Wait(40),
+            Action::Shot("01_home"),
+            Action::CursorToScreen(Vec2::new(500.0, 150.0)),
+            Action::Wait(2),
+            Action::Scroll(1.0),
+            Action::Wait(40),
+            Action::Shot("02_zoomed_in_top_right"),
+            Action::Scroll(-1.0),
+            Action::Wait(2),
+            Action::Scroll(-1.0),
+            Action::Wait(2),
+            Action::Scroll(-1.0),
+            Action::Wait(40),
+            Action::Shot("03_zoomed_out"),
+            Action::CursorToScreen(Vec2::new(320.0, 300.0)),
+            Action::Wait(2),
+            Action::MouseDown,
+            Action::Wait(2),
+            Action::CursorToScreen(Vec2::new(200.0, 250.0)),
+            Action::Wait(2),
+            Action::CursorToScreen(Vec2::new(60.0, 200.0)),
+            Action::Wait(2),
+            Action::MouseUp,
+            Action::Wait(30),
+            Action::Shot("04_panned"),
+            Action::Exit,
+        ],
         // Drag-and-drop: pull the treadmill out from under Tama (she stops
-        // running), hold the fish tank over the wall (tinted; released there it
-        // snaps back), then set the tank down on the floor.
+        // running); drag the fish tank at a wall (it slides along it, its
+        // ghost at the cursor), into the bag and back out onto the floor; the
+        // empty plate into the gym; the gym's food onto the hotbar, where it
+        // flies to the food already there.
         "drag" => vec![
             Action::WaitReady,
             Action::Focus(ROOM_GYM),
@@ -743,20 +868,54 @@ fn scenario(name: &str) -> Vec<Action> {
             Action::Wait(3),
             Action::CursorTo(ROOM_HOME, Vec2::new(60.0, 40.0)),
             Action::Wait(3),
-            Action::Shot("22_tank_over_wall"),
+            Action::Shot("22_tank_at_wall"),
+            Action::CursorTo(ROOM_HOME, Vec2::new(140.0, 0.0)),
+            Action::Wait(3),
+            Action::Shot("23_tank_slid_along"),
+            Action::CursorToGrip,
+            Action::Wait(20),
+            Action::CursorToSlot(12),
+            Action::Wait(10),
+            Action::Shot("24_tank_over_bag"),
             Action::MouseUp,
             Action::Wait(10),
-            Action::Shot("23_tank_snapped_back"),
-            Action::CursorToItem(CarriableKind::FishTank, Vec2::new(10.0, 32.0)),
+            Action::Shot("25_tank_stored"),
+            Action::MouseDown,
+            Action::Wait(3),
+            // Up off the panel, which drops, then down to the floor.
+            Action::CursorToScreen(Vec2::new(320.0, 120.0)),
+            Action::Wait(20),
+            Action::CursorTo(ROOM_HOME, Vec2::new(60.0, -50.0)),
+            Action::Wait(20),
+            Action::MouseUp,
+            Action::Wait(10),
+            Action::Shot("26_tank_back_out"),
+            Action::Overview(true),
+            Action::Wait(60),
+            Action::CursorToItemIn(ROOM_HOME, CarriableKind::Plate, Vec2::new(0.0, 0.0)),
             Action::Wait(3),
             Action::MouseDown,
             Action::Wait(3),
-            Action::CursorTo(ROOM_HOME, Vec2::new(75.0, -45.0)),
+            Action::CursorTo(ROOM_GYM, Vec2::new(30.0, -40.0)),
             Action::Wait(3),
+            Action::Shot("27_plate_over_gym"),
             Action::MouseUp,
             Action::Wait(10),
-            Action::Shot("24_tank_moved"),
-            Action::Wait(5),
+            Action::Shot("28_plate_in_gym"),
+            Action::Overview(false),
+            Action::Focus(ROOM_GYM),
+            Action::Wait(40),
+            Action::CursorTo(ROOM_GYM, GYM_PLATE_POS),
+            Action::Wait(3),
+            Action::MouseDown,
+            Action::Wait(3),
+            Action::CursorToSlot(5),
+            Action::Wait(3),
+            Action::MouseUp,
+            Action::Wait(8),
+            Action::Shot("29_food_flying"),
+            Action::Wait(30),
+            Action::Shot("30_food_stacked"),
             Action::Exit,
         ],
         _ => vec![
@@ -786,10 +945,16 @@ pub struct CarriedByCursor {
     /// Item position minus cursor position at pickup (room-local), so the item
     /// keeps its grip point instead of jumping its anchor onto the cursor.
     pub grab_offset: Vec2,
-    /// Sprite colour before pickup. The item is tinted while hovering over a spot
-    /// it can't be dropped on; this restores it.
-    pub color: Color,
 }
+
+/// A see-through copy of a dragged item, drawn at the cursor while the item
+/// itself is held back by a wall (or over another room).
+#[derive(Component)]
+struct DragGhost;
+
+/// Ghosts are drawn over everything in the world, dimmed rooms included.
+const GHOST_Z: f32 = room::DIM_Z + 5.0;
+const GHOST_ALPHA: f32 = 0.5;
 
 #[derive(Clone, Debug, Component)]
 pub struct Carriable {
@@ -797,12 +962,18 @@ pub struct Carriable {
 }
 
 /// Identifies a saved object so it can be respawned from a save (see
-/// [`spawn_item`]). Every kind can be dragged around by the player.
+/// [`spawn_item`]). Most kinds can be dragged around by the player.
 #[derive(Clone, Copy, Debug, PartialEq, Component, Serialize, Deserialize)]
 pub enum CarriableKind {
     Plate,
     Treadmill,
     FishTank,
+    /// A stack of empty plates (see [`habits`]).
+    PlatePile,
+    /// A piece of a smashed plate: swept up, not carried.
+    Shard,
+    /// What's left of a pet that died: thrown away, not carried.
+    Remains,
 }
 
 /// A pet's sprite colour (white for the plain art). Saves store it, so a pet
@@ -1014,7 +1185,7 @@ fn decorate_gym(commands: &mut Commands, _: &AssetServer, room: Entity, _: RoomI
 }
 
 fn populate_outside(commands: &mut Commands, asset_server: &AssetServer, room: Entity, id: RoomId) {
-    spawn_character(commands, room, asset_server, id, starting_pet(2), Vec2::new(0.0, -40.0), Color::WHITE);
+    spawn_character(commands, room, asset_server, id, starting_pet(2), Vec2::new(0.0, -62.0), Color::WHITE);
 }
 
 fn setup(
@@ -1177,6 +1348,11 @@ pub(crate) fn spawn_item(
                 )],
             ));
         }
+        CarriableKind::PlatePile => habits::spawn_pile(commands, room, asset_server, room_id, local_pos, 1),
+        CarriableKind::Shard => habits::spawn_shard(commands, room, asset_server, room_id, local_pos, 0),
+        CarriableKind::Remains => {
+            habits::spawn_remains(commands, room, asset_server, room_id, local_pos, PetLook::default())
+        }
         CarriableKind::FishTank => {
             // Anchored at its base, so its position is where it stands on the
             // floor — that's the point checked when it is set down. A fish
@@ -1221,14 +1397,57 @@ pub(crate) fn is_walkable(pos: Vec2, collision: &Image) -> bool {
     }
 }
 
-fn sprite_movement(
+/// The walkable point closest to `pos` (room-local), searching outward ring by
+/// ring; `None` if the map has no floor at all.
+pub(crate) fn nearest_walkable(pos: Vec2, collision: &Image) -> Option<Vec2> {
+    if is_walkable(pos, collision) {
+        return Some(pos);
+    }
+    let reach = collision.width().max(collision.height()) as i32;
+    for r in 1..reach {
+        let mut best: Option<Vec2> = None;
+        for dy in -r..=r {
+            for dx in -r..=r {
+                if dx.abs() != r && dy.abs() != r {
+                    continue;
+                }
+                let p = pos + Vec2::new(dx as f32, dy as f32);
+                if is_walkable(p, collision) && best.is_none_or(|b| p.distance_squared(pos) < b.distance_squared(pos)) {
+                    best = Some(p);
+                }
+            }
+        }
+        if best.is_some() {
+            return best;
+        }
+    }
+    None
+}
+
+pub(crate) fn sprite_movement(
     time: Res<Time>,
     rooms: Res<Rooms>,
     room_q: Query<&room::Room>,
     images: Res<Assets<Image>>,
-    mut movers: Query<(&mut Transform, &mut NavigationDestination, &RoomId)>,
+    mut movers: Query<(&mut Transform, &mut NavigationDestination, &RoomId), Without<CarriedByCursor>>,
 ) {
     for (mut transform, mut target, room_id) in &mut movers {
+        let map = rooms
+            .by_id
+            .get(room_id)
+            .and_then(|e| room_q.get(*e).ok())
+            .and_then(|r| images.get(&r.collision));
+        // Anything standing inside a wall (an old save, a bad spawn) steps out
+        // to the nearest floor.
+        if let Some(map) = map {
+            let here = transform.translation.truncate();
+            if !is_walkable(here, map) {
+                if let Some(free) = nearest_walkable(here, map) {
+                    transform.translation.x = free.x;
+                    transform.translation.y = free.y;
+                }
+            }
+        }
         let Some(dest) = target.0 else {
             continue;
         };
@@ -1242,11 +1461,6 @@ fn sprite_movement(
         // centered on that origin too. Stay on walkable pixels: try the full
         // step, then slide along a single axis, and stop only if both are
         // blocked. While the map is still loading, movement is free.
-        let map = rooms
-            .by_id
-            .get(room_id)
-            .and_then(|e| room_q.get(*e).ok())
-            .and_then(|r| images.get(&r.collision));
         let resolved = match map {
             None => Some(next),
             Some(map) if is_walkable(next, map) => Some(next),
@@ -1293,8 +1507,21 @@ fn animate_walk(
     }
 }
 
+/// The welcome note shown at start-up; any click puts it away.
+#[derive(Component)]
+struct Welcome;
+
+fn dismiss_welcome(mut commands: Commands, mouse: Res<ButtonInput<MouseButton>>, notes: Query<Entity, With<Welcome>>) {
+    if mouse.get_just_pressed().next().is_some() {
+        for e in &notes {
+            commands.entity(e).despawn();
+        }
+    }
+}
+
 fn textbox(asset_server: &AssetServer) -> impl Bundle + use<> {
     (
+        Welcome,
         Node {
             width: Val::Percent(100.0),
             height: Val::Percent(100.0),
@@ -1339,7 +1566,7 @@ fn textbox(asset_server: &AssetServer) -> impl Bundle + use<> {
 const CARRIED_Z: f32 = 10.0;
 
 /// Converts the current cursor position into a world-space point via the camera.
-fn cursor_world_position(
+pub(crate) fn cursor_world_position(
     window: &Window,
     camera: &Camera,
     camera_transform: &GlobalTransform,
@@ -1348,24 +1575,6 @@ fn cursor_world_position(
         .cursor_position()
         .and_then(|cursor| camera.viewport_to_world(camera_transform, cursor).ok())
         .map(|ray| ray.origin.truncate())
-}
-
-fn handle_click(
-    mouse_button_input: Res<ButtonInput<MouseButton>>,
-    camera: Single<(&Camera, &GlobalTransform)>,
-    windows: Query<&Window>,
-    mut commands: Commands,
-) {
-    if !mouse_button_input.just_pressed(MouseButton::Right) {
-        return;
-    }
-    let Ok(window) = windows.single() else {
-        return;
-    };
-    let (camera, camera_transform) = *camera;
-    if let Some(pos) = cursor_world_position(window, camera, camera_transform) {
-        commands.trigger(MoveClick { pos });
-    }
 }
 
 /// Centre (world space) of the room `id`, or the origin if it isn't loaded.
@@ -1394,8 +1603,37 @@ fn can_drop(
         .is_none_or(|map| is_walkable(pos, map))
 }
 
-/// Tint mixed into a dragged item while it is over a spot it can't be dropped.
-const BLOCKED_TINT: Color = Color::srgb(1.0, 0.3, 0.3);
+/// Where an item dragged from `from` toward `to` (room-local) ends up: as
+/// far along as the floor lets it go, sliding along any wall in the way
+/// rather than stopping at it. With no map yet it goes straight there.
+pub(crate) fn slide(from: Vec2, to: Vec2, map: Option<&Image>) -> Vec2 {
+    let Some(map) = map else {
+        return to;
+    };
+    // An item somehow off the floor first steps onto it.
+    let mut at = if is_walkable(from, map) { from } else { nearest_walkable(from, map).unwrap_or(from) };
+    for _ in 0..512 {
+        let left = to - at;
+        if left.length() < 0.5 {
+            return if is_walkable(to, map) { to } else { at };
+        }
+        let step = left.clamp_length_max(1.0);
+        // The straight step, or else one along either axis alone.
+        let along_x = Vec2::new(left.x.clamp(-1.0, 1.0), 0.0);
+        let along_y = Vec2::new(0.0, left.y.clamp(-1.0, 1.0));
+        let moved = [step, along_x, along_y]
+            .into_iter()
+            .filter(|d| *d != Vec2::ZERO)
+            .map(|d| at + d)
+            // Only moves that bring it closer, so it can't jitter back and forth.
+            .find(|p| p.distance_squared(to) < at.distance_squared(to) && is_walkable(*p, map));
+        match moved {
+            Some(p) => at = p,
+            None => break,
+        }
+    }
+    at
+}
 
 /// Press the left button on a [`Carriable`] to pick it up; it is dragged while
 /// the button is held ([`carry_follow_cursor`]) and set down on release
@@ -1406,7 +1644,8 @@ fn carry_on_press(
     mut cursor: ResMut<Cursor>,
     rooms: Res<Rooms>,
     room_q: Query<&room::Room>,
-    items: Query<(&Carriable, &RoomId, &Transform, &Sprite), Without<CarriedByCursor>>,
+    items: Query<(&Carriable, &RoomId, &Transform, &Sprite, Option<&Anchor>, Option<&Children>), Without<CarriedByCursor>>,
+    parts: Query<(&Sprite, &Transform, Option<&Anchor>), (Without<outline::OutlineSprite>, Without<SelectionIndicator>)>,
     tool: Option<Res<Tool>>,
 ) {
     // A single click fires a press for every entity under the pointer (and
@@ -1419,7 +1658,7 @@ fn carry_on_press(
         return;
     }
     let target = press.entity;
-    let Ok((carriable, room_id, transform, sprite)) = items.get(target) else {
+    let Ok((carriable, room_id, transform, sprite, anchor, children)) = items.get(target) else {
         return;
     };
     if carriable.weight > cursor.max_weight {
@@ -1431,16 +1670,30 @@ fn carry_on_press(
         local - (hit.truncate() - room_center(&rooms, &room_q, room_id))
     });
     cursor.carrying = Some(target);
-    commands.entity(target).insert(CarriedByCursor {
-        ground_z: transform.translation.z,
-        origin: local,
-        grab_offset,
-        color: sprite.color,
-    });
+    commands.entity(target).insert(CarriedByCursor { ground_z: transform.translation.z, origin: local, grab_offset });
+    // Its ghost: the same sprites (the plate's food, the tank's fish...), faded.
+    let faded = |s: &Sprite| Sprite { color: s.color.with_alpha(s.color.alpha() * GHOST_ALPHA), ..s.clone() };
+    let ghost = commands
+        .spawn((
+            faded(sprite),
+            anchor.copied().unwrap_or_default(),
+            Transform::from_xyz(0.0, 0.0, GHOST_Z),
+            Visibility::Hidden,
+            Pickable::IGNORE,
+            DragGhost,
+        ))
+        .id();
+    for child in children.into_iter().flatten() {
+        if let Ok((s, tf, a)) = parts.get(*child) {
+            commands.spawn((faded(s), a.copied().unwrap_or_default(), *tf, Pickable::IGNORE, ChildOf(ghost)));
+        }
+    }
 }
 
-/// Keeps the dragged item under the cursor, in its room's local space, rendered
-/// on top of everything and tinted when it can't be dropped where it is.
+/// Keeps the dragged item on its room's floor as close under the cursor as it
+/// can get, drawn over the room's contents. Where the cursor is beyond a wall
+/// (or over another room), the item slides along the wall and a faded copy
+/// follows the cursor; over the inventory, the item's icon does.
 fn carry_follow_cursor(
     cursor: Res<Cursor>,
     windows: Query<&Window>,
@@ -1448,14 +1701,19 @@ fn carry_follow_cursor(
     rooms: Res<Rooms>,
     room_q: Query<&room::Room>,
     images: Res<Assets<Image>>,
-    mut carried: Query<(&CarriedByCursor, &RoomId, &mut Transform, &mut Sprite)>,
+    lift: Res<inventory::Lift>,
+    mut icon: ResMut<inventory::CarriedIcon>,
+    mut carried: Query<(&CarriedByCursor, &RoomId, &mut Transform, &CarriableKind, Option<&Plate>), Without<DragGhost>>,
+    mut ghosts: Query<(&mut Transform, &mut Visibility), With<DragGhost>>,
 ) {
-    let Some(entity) = cursor.carrying else {
+    let Some((carry, room_id, mut transform, kind, plate)) = cursor.carrying.and_then(|e| carried.get_mut(e).ok())
+    else {
+        if icon.0.is_some() {
+            icon.0 = None;
+        }
         return;
     };
-    let Ok((carry, room_id, mut transform, mut sprite)) = carried.get_mut(entity) else {
-        return;
-    };
+    icon.0 = tools::stored(*kind, plate.map_or(0.0, |p| p.food));
     let Ok(window) = windows.single() else {
         return;
     };
@@ -1463,27 +1721,37 @@ fn carry_follow_cursor(
     let Some(world) = cursor_world_position(window, camera, camera_transform) else {
         return;
     };
-    let local = world - room_center(&rooms, &room_q, room_id) + carry.grab_offset;
-    transform.translation = local.extend(CARRIED_Z);
-    sprite.color = if can_drop(local, room_id, &rooms, &room_q, &images) {
-        carry.color
-    } else {
-        carry.color.mix(&BLOCKED_TINT, 0.6)
-    };
+    let room = rooms.by_id.get(room_id).and_then(|e| room_q.get(*e).ok());
+    let center = room.map_or(Vec2::ZERO, |r| r.center);
+    let map = room.and_then(|r| images.get(&r.collision));
+    let want = world - center + carry.grab_offset;
+    let at = slide(transform.translation.truncate(), want, map);
+    transform.translation = at.extend(CARRIED_Z);
+    let apart = at.distance(want) > 1.5;
+    for (mut tf, mut vis) in &mut ghosts {
+        tf.translation = (world + carry.grab_offset).extend(GHOST_Z);
+        vis.set_if_neq(if apart && !lift.hovered { Visibility::Visible } else { Visibility::Hidden });
+    }
 }
 
-/// Sets the dragged item down once the left button is up: where it is if that's
-/// walkable floor, otherwise back where it was picked up. Checks "not pressed"
+/// Sets the dragged item down once the left button is up. Over the inventory
+/// it goes in (onto its stack); over the floor of another open room it moves
+/// there; otherwise it stays where it was dragged to. Checks "not pressed"
 /// rather than "just released" so a release the window never saw (e.g. let go
 /// outside it) still ends the drag.
 fn carry_release(
     mouse: Res<ButtonInput<MouseButton>>,
     mut commands: Commands,
     mut cursor: ResMut<Cursor>,
+    windows: Query<&Window>,
+    camera: Single<(&Camera, &GlobalTransform)>,
     rooms: Res<Rooms>,
     room_q: Query<&room::Room>,
     images: Res<Assets<Image>>,
-    mut carried: Query<(&CarriedByCursor, &RoomId, &mut Transform, &mut Sprite)>,
+    unlocked: Res<UnlockedRooms>,
+    mut store: StoreParams,
+    mut carried: Query<(&CarriedByCursor, &RoomId, &mut Transform, &CarriableKind, Option<&Plate>, Option<&habits::PlatePile>)>,
+    ghosts: Query<Entity, With<DragGhost>>,
 ) {
     let Some(entity) = cursor.carrying else {
         return;
@@ -1492,41 +1760,54 @@ fn carry_release(
         return;
     }
     cursor.carrying = None;
-    let Ok((carry, room_id, mut transform, mut sprite)) = carried.get_mut(entity) else {
+    for ghost in &ghosts {
+        commands.entity(ghost).despawn();
+    }
+    let Ok((carry, room_id, mut transform, kind, plate, pile)) = carried.get_mut(entity) else {
         return;
     };
-    let pos = transform.translation.truncate();
-    let rest = if can_drop(pos, room_id, &rooms, &room_q, &images) {
-        pos
-    } else {
-        carry.origin
-    };
-    transform.translation = rest.extend(carry.ground_z);
-    sprite.color = carry.color;
     commands.entity(entity).remove::<CarriedByCursor>();
+    let screen = windows.single().ok().and_then(|w| w.cursor_position());
+    let (camera, camera_transform) = *camera;
+    let world = windows.single().ok().and_then(|w| cursor_world_position(w, camera, camera_transform));
+    let item = tools::stored(*kind, plate.map_or(0.0, |p| p.food));
+    // A pile goes in as all its plates.
+    let count = pile.map_or(1, |p| p.count);
+
+    // Into the inventory, onto its stack.
+    if let (true, Some(item)) = (store.lift.hovered, item) {
+        let on = store.slots.iter().find(|(_, h)| h.0).map(|(s, _)| s.0);
+        if let Some(went) = store.inv.put(item, count, on) {
+            if let (Some(from), true) = (screen, on != Some(went)) {
+                store.flights.write(inventory::ItemFlight { item, from, slot: went });
+            }
+            commands.entity(entity).despawn();
+            commands.spawn((AudioPlayer::new(store.assets.load("sfx/take.ogg")), PlaybackSettings::DESPAWN));
+            return;
+        }
+        commands.spawn((AudioPlayer::new(store.assets.load("sfx/blocked.ogg")), PlaybackSettings::DESPAWN));
+    }
+    // Into another room, if it was let go over its floor.
+    let footprint = item.and_then(tools::placed).map_or(&[Vec2::ZERO][..], |p| p.2);
+    if let Some((room_e, room, local)) = world
+        .map(|w| w + carry.grab_offset)
+        .and_then(|w| tools::floor_at(w, footprint, &rooms, &room_q, &images, &unlocked))
+        .filter(|(_, r, _)| r.id != *room_id)
+    {
+        commands.entity(entity).insert((ChildOf(room_e), room.id, Transform::from_translation(local.extend(carry.ground_z))));
+        return;
+    }
+    transform.translation.z = carry.ground_z;
 }
 
-#[derive(Event)]
-struct MoveClick {
-    pos: Vec2,
-}
-
-fn testevent(
-    trigger: On<MoveClick>,
-    controller: Res<RtsController>,
-    rooms: Res<Rooms>,
-    room_q: Query<&room::Room>,
-    mut navigators: Query<(&mut NavigationDestination, &RoomId)>,
-) {
-    let Some(selected) = controller.selected_entity else {
-        return;
-    };
-    let Ok((mut nav, room_id)) = navigators.get_mut(selected) else {
-        return;
-    };
-    // The click is in world space; the selected pet navigates in its room's
-    // local space, so rebase the destination onto the room centre.
-    nav.0 = Some(trigger.event().pos - room_center(&rooms, &room_q, room_id));
+/// What putting a dragged item into the inventory needs.
+#[derive(bevy::ecs::system::SystemParam)]
+struct StoreParams<'w, 's> {
+    lift: Res<'w, inventory::Lift>,
+    inv: ResMut<'w, inventory::Inventory>,
+    slots: Query<'w, 's, (&'static inventory::Slot, &'static bevy::picking::hover::Hovered)>,
+    flights: MessageWriter<'w, inventory::ItemFlight>,
+    assets: Res<'w, AssetServer>,
 }
 
 #[cfg(test)]
@@ -1535,100 +1816,44 @@ mod tests {
     use bevy::asset::RenderAssetUsages;
     use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 
-    const GROUND_Z: f32 = 0.4;
-    const ORIGIN: Vec2 = Vec2::new(-3.0, -2.0);
-    const TINT: Color = Color::srgb(0.2, 0.3, 0.4);
-
-    /// One 20x20 room whose collision map is entirely floor (`walkable`) or
-    /// entirely wall, holding a single item mid-drag at `held` (room-local),
-    /// picked up from [`ORIGIN`]. Returns the app and the item.
-    fn drag_app(walkable: bool, held: Vec2) -> (App, Entity) {
-        let mut app = App::new();
-        let alpha = if walkable { 255 } else { 0 };
-        let map = Image::new_fill(
-            Extent3d { width: 20, height: 20, depth_or_array_layers: 1 },
+    /// A 40x40 collision map whose floor is the square |x|, |y| <= 10
+    /// (room-local).
+    fn square_floor() -> Image {
+        let mut map = Image::new_fill(
+            Extent3d { width: 40, height: 40, depth_or_array_layers: 1 },
             TextureDimension::D2,
-            &[255, 0, 0, alpha],
+            &[255, 0, 0, 0],
             TextureFormat::Rgba8UnormSrgb,
             RenderAssetUsages::all(),
         );
-        let mut images = Assets::<Image>::default();
-        let collision = images.add(map);
-        app.insert_resource(images);
-        app.init_resource::<ButtonInput<MouseButton>>();
-
-        let room = app
-            .world_mut()
-            .spawn(room::Room {
-                id: RoomId(0),
-                center: Vec2::new(500.0, 0.0),
-                half_size: Vec2::splat(10.0),
-                collision,
-            })
-            .id();
-        let mut rooms = Rooms::default();
-        rooms.by_id.insert(RoomId(0), room);
-        app.insert_resource(rooms);
-
-        let item = app
-            .world_mut()
-            .spawn((
-                Transform::from_translation(held.extend(CARRIED_Z)),
-                Sprite { color: TINT.mix(&BLOCKED_TINT, 0.6), ..default() },
-                RoomId(0),
-                CarriedByCursor {
-                    ground_z: GROUND_Z,
-                    origin: ORIGIN,
-                    grab_offset: Vec2::ZERO,
-                    color: TINT,
-                },
-            ))
-            .id();
-        app.insert_resource(Cursor { carrying: Some(item), max_weight: 5 });
-        app.add_systems(Update, carry_release);
-        (app, item)
-    }
-
-    fn assert_set_down(app: &App, item: Entity, at: Vec2) {
-        let tf = app.world().get::<Transform>(item).unwrap();
-        assert_eq!(tf.translation, at.extend(GROUND_Z), "item not set down at {at}");
-        assert_eq!(app.world().get::<Sprite>(item).unwrap().color, TINT, "tint not restored");
-        assert!(app.world().get::<CarriedByCursor>(item).is_none(), "still marked carried");
-        assert_eq!(app.world().resource::<Cursor>().carrying, None);
+        for y in 10..31 {
+            for x in 10..31 {
+                map.set_color_at(x, y, Color::WHITE).unwrap();
+            }
+        }
+        map
     }
 
     #[test]
-    fn releasing_over_floor_drops_item_there() {
-        let held = Vec2::new(4.0, 5.0);
-        let (mut app, item) = drag_app(true, held);
-        app.update();
-        assert_set_down(&app, item, held);
+    fn dragged_items_go_where_the_floor_lets_them() {
+        let map = square_floor();
+        // Straight there across open floor.
+        assert_eq!(slide(Vec2::ZERO, Vec2::new(5.0, -3.0), Some(&map)), Vec2::new(5.0, -3.0));
+        // Out past the right wall: held at the wall, level with the cursor.
+        let at = slide(Vec2::ZERO, Vec2::new(40.0, 4.0), Some(&map));
+        assert!((at.x - 10.0).abs() <= 1.0 && (at.y - 4.0).abs() <= 1.0, "{at}");
+        // Then dragged up beyond the corner: slides along the wall into it.
+        let at = slide(at, Vec2::new(40.0, 40.0), Some(&map));
+        assert!((at.x - 10.0).abs() <= 1.0 && (at.y - 10.0).abs() <= 1.0, "{at}");
+        // No map yet: anywhere.
+        assert_eq!(slide(Vec2::ZERO, Vec2::new(99.0, 0.0), None), Vec2::new(99.0, 0.0));
     }
 
     #[test]
-    fn releasing_over_wall_returns_item_to_pickup_spot() {
-        let (mut app, item) = drag_app(false, Vec2::new(4.0, 5.0));
-        app.update();
-        assert_set_down(&app, item, ORIGIN);
-    }
-
-    #[test]
-    fn releasing_outside_the_room_returns_item() {
-        // Off the edge of the collision map counts as not walkable.
-        let (mut app, item) = drag_app(true, Vec2::new(40.0, 0.0));
-        app.update();
-        assert_set_down(&app, item, ORIGIN);
-    }
-
-    #[test]
-    fn item_stays_held_while_button_is_down() {
-        let held = Vec2::new(4.0, 5.0);
-        let (mut app, item) = drag_app(true, held);
-        app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
-        app.update();
-        assert!(app.world().get::<CarriedByCursor>(item).is_some(), "dropped while held");
-        assert_eq!(app.world().resource::<Cursor>().carrying, Some(item));
-        let tf = app.world().get::<Transform>(item).unwrap();
-        assert_eq!(tf.translation, held.extend(CARRIED_Z));
+    fn things_in_walls_step_onto_the_nearest_floor() {
+        let map = square_floor();
+        assert_eq!(nearest_walkable(Vec2::new(3.0, 3.0), &map), Some(Vec2::new(3.0, 3.0)));
+        let out = nearest_walkable(Vec2::new(0.0, 15.0), &map).unwrap();
+        assert!(is_walkable(out, &map) && (out.y - 10.0).abs() <= 1.0 && out.x == 0.0, "{out}");
     }
 }

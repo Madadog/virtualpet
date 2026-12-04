@@ -22,6 +22,10 @@ use crate::gold::{Coin, CoinArt, CoinState, Gold, spawn_coin};
 use crate::inventory::Inventory;
 use crate::room::{Room, RoomId, Rooms, WorldDefs, spawn_rooms};
 use crate::unlock::UnlockedRooms;
+use crate::habits::{self, Handled, PlatePile, Remains, Shard};
+
+/// The parts of a saved item only some kinds have.
+type ItemExtras = (Option<&'static PlatePile>, Option<&'static Shard>, Option<&'static Remains>, Option<&'static Handled>);
 use crate::virtualpet::{PetLook, STAT_MAX, VirtualPet};
 use crate::{
     BaseTint, CarriableKind, CarriedByCursor, DOG_POS, FISH_TANK_POS, GYM_TREADMILL_POS, PET_NAMES, ROOM_GYM,
@@ -128,6 +132,16 @@ pub struct ItemSave {
     /// pre-economy saves restore a stocked plate rather than an empty one.
     #[serde(default = "default_food")]
     pub food: f32,
+    /// Plates in a pile, or which shard it is.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub count: u32,
+    /// Whose remains these are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look: Option<PetLook>,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 fn default_food() -> f32 {
@@ -167,6 +181,8 @@ fn migrate(data: &mut SaveData) {
             pos: FISH_TANK_POS.to_array(),
             kind: CarriableKind::FishTank,
             food: 0.0,
+            count: 0,
+            look: None,
         });
     }
     if data.version < 2 {
@@ -243,7 +259,7 @@ fn on_save_request(
     unlocked: Res<UnlockedRooms>,
     inventory: Res<Inventory>,
     pets: Query<(&RoomId, &Transform, &BaseTint, &VirtualPet)>,
-    items: Query<(&RoomId, &Transform, &CarriableKind, Option<&Plate>, Option<&CarriedByCursor>)>,
+    items: Query<(&RoomId, &Transform, &CarriableKind, Option<&Plate>, Option<&CarriedByCursor>, ItemExtras)>,
     coins: Query<(&RoomId, &Coin)>,
     tower: Option<Res<crate::tower::Tower>>,
 ) {
@@ -276,14 +292,18 @@ fn on_save_request(
             pet: back.revived(),
         });
     }
-    for (id, transform, kind, plate, carried) in &items {
-        // An item mid-drag is saved where it was picked up, not in the air.
+    for (id, transform, kind, plate, carried, (pile, shard, remains, handled)) in &items {
+        // An item mid-drag is saved where it was picked up, not in the air;
+        // one in a pet's hands or flying, where it was or will be lying.
         let pos = carried.map_or(transform.translation.truncate(), |c| c.origin);
+        let pos = handled.map_or(pos, |h| h.rest);
         data.items.push(ItemSave {
             room: id.0,
             pos: pos.to_array(),
             kind: *kind,
             food: plate.map_or(0.0, |p| p.food),
+            count: pile.map(|p| p.count).or(shard.map(|s| s.0)).unwrap_or(0),
+            look: remains.map(|r| r.look),
         });
     }
     for (id, coin) in &coins {
@@ -387,16 +407,17 @@ fn apply_load(
         }
     }
     for item in &data.items {
-        if let Some(&room) = rooms.by_id.get(&RoomId(item.room)) {
-            spawn_item(
-                &mut commands,
-                room,
-                &asset_server,
-                RoomId(item.room),
-                item.kind,
-                Vec2::from(item.pos),
-                item.food,
-            );
+        let Some(&room) = rooms.by_id.get(&RoomId(item.room)) else {
+            continue;
+        };
+        let (id, at) = (RoomId(item.room), Vec2::from(item.pos));
+        match item.kind {
+            CarriableKind::PlatePile => habits::spawn_pile(&mut commands, room, &asset_server, id, at, item.count),
+            CarriableKind::Shard => habits::spawn_shard(&mut commands, room, &asset_server, id, at, item.count),
+            CarriableKind::Remains => {
+                habits::spawn_remains(&mut commands, room, &asset_server, id, at, item.look.unwrap_or_default())
+            }
+            kind => spawn_item(&mut commands, room, &asset_server, id, kind, at, item.food),
         }
     }
     for c in &data.coins {
@@ -435,9 +456,9 @@ mod tests {
             coins: vec![CoinSave { room: 0, pos: [-20.0, -60.0], value: 5.0 }],
             inventory: Some(Inventory::default()),
             items: vec![
-                ItemSave { room: 0, pos: [0.0, -7.0], kind: CarriableKind::Plate, food: 3.5 },
-                ItemSave { room: 0, pos: [40.0, -50.0], kind: CarriableKind::Treadmill, food: 0.0 },
-                ItemSave { room: 0, pos: [-6.0, -40.5], kind: CarriableKind::FishTank, food: 0.0 },
+                ItemSave { room: 0, pos: [0.0, -7.0], kind: CarriableKind::Plate, food: 3.5, count: 0, look: None },
+                ItemSave { room: 0, pos: [40.0, -50.0], kind: CarriableKind::Treadmill, food: 0.0, count: 0, look: None },
+                ItemSave { room: 0, pos: [-6.0, -40.5], kind: CarriableKind::FishTank, food: 0.0, count: 0, look: None },
             ],
         };
         let text = ron::ser::to_string_pretty(&data, ron::ser::PrettyConfig::default()).unwrap();
@@ -490,8 +511,8 @@ mod tests {
             rooms: vec![RoomSave { id: 0, center: [0.0, 0.0] }],
             pets: vec![pet([40.0, -50.0]), pet([-30.0, -55.0])],
             items: vec![
-                ItemSave { room: 0, pos: [40.0, -50.0], kind: CarriableKind::Treadmill, food: 0.0 },
-                ItemSave { room: 0, pos: [0.0, -70.0], kind: CarriableKind::Plate, food: 8.0 },
+                ItemSave { room: 0, pos: [40.0, -50.0], kind: CarriableKind::Treadmill, food: 0.0, count: 0, look: None },
+                ItemSave { room: 0, pos: [0.0, -70.0], kind: CarriableKind::Plate, food: 8.0, count: 0, look: None },
             ],
             ..default()
         };

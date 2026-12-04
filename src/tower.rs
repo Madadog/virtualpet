@@ -45,7 +45,7 @@ use crate::rts::{NavigationDestination, RtsController, SelectionIndicator, desel
 use crate::save::PendingLoad;
 use crate::unlock::{DoorNotes, ScriptedDoor, UnlockedRooms};
 use crate::virtualpet::VirtualPet;
-use crate::{BaseTint, ROOM_HALL, ROOM_HOME, is_walkable, spawn_character};
+use crate::{BaseTint, ROOM_HOME, is_walkable, spawn_character};
 
 /// The West Hall, between the hallway and the trash room.
 pub const ROOM_HALL2: RoomId = RoomId(9);
@@ -171,9 +171,9 @@ pub fn tower_rooms() -> Vec<RoomDef> {
         id: ROOM_HALL2,
         name: "West Hall",
         description: "A stone hall, with a tower set into its wall.",
-        price: 0,
+        price: 500,
         starts_unlocked: false,
-        unlocked_with: Some(ROOM_HALL),
+        unlocked_with: None,
         earned: false,
         art: RoomArt::Generated(hall2_shape()),
         populate: None,
@@ -187,9 +187,9 @@ pub fn tower_rooms() -> Vec<RoomDef> {
             description: FLOOR_DESCRIPTIONS[i].as_str(),
             price: 0,
             starts_unlocked: false,
-            // The first floor opens with the hall; the rest are won.
-            unlocked_with: (n == 1).then_some(ROOM_HALL2),
-            earned: n > 1,
+            // The first floor opens when a pet walks in; the rest are won.
+            unlocked_with: None,
+            earned: true,
             art: RoomArt::Generated(floor_shape(n)),
             populate: None,
             decorate: None,
@@ -610,6 +610,8 @@ impl Respawn {
         let mut pet = self.pet.clone();
         pet.health = pet.max_health();
         pet.energy = pet.energy.max(40.0);
+        // Whatever it was hoarding stayed where it fell.
+        pet.hoard = 0.0;
         pet
     }
 }
@@ -671,8 +673,7 @@ pub fn frontier(unlocked: &UnlockedRooms) -> Option<u32> {
     (1..=FLOORS).take_while(|&n| unlocked.contains(floor_room(n))).last()
 }
 
-/// Everything needed to put the tower back as it was: floors above the first
-/// locked, no enemies or shots, and the camera off any floor that closed.
+/// Everything needed to put the tower back as it was: every floor locked, no enemies or shots, and the camera off any floor that closed.
 #[derive(SystemParam)]
 struct Reset<'w, 's> {
     commands: Commands<'w, 's>,
@@ -686,7 +687,7 @@ struct Reset<'w, 's> {
 
 impl Reset<'_, '_> {
     fn reset_tower(&mut self) {
-        self.unlocked.0.retain(|id| floor_of(*id).is_none_or(|n| n == 1));
+        self.unlocked.0.retain(|id| floor_of(*id).is_none());
         for e in &self.fighting {
             self.commands.entity(e).despawn();
         }
@@ -724,7 +725,8 @@ fn track_occupant(
         return;
     }
     let now = pets.iter().find(|(_, room)| floor_of(**room).is_some()).map(|(e, _)| e);
-    if tower.occupant.is_some() && now.is_none() {
+    // Nobody inside: no floor stays open (older saves kept the first one).
+    if now.is_none() && (tower.occupant.is_some() || reset.unlocked.0.iter().any(|id| floor_of(*id).is_some())) {
         reset.reset_tower();
     }
     if now != tower.occupant {
@@ -1285,6 +1287,8 @@ fn settle_fights(
     enemies: Query<(Entity, &GlobalTransform, &Enemy)>,
     mut inv: ResMut<Inventory>,
     mut rng: Local<Rng>,
+    mut coin_rng: ResMut<crate::gold::CoinRng>,
+    images: Res<Assets<Image>>,
     mut reset: Reset,
 ) {
     let Some(occupant) = tower.occupant else {
@@ -1342,6 +1346,14 @@ fn settle_fights(
     if let Some((room_entity, _)) = reset.room(room) {
         let at = pet_local(pet_tf, &reset, room) + Vec2::new(0.0, 36.0);
         popup(&mut reset.commands, &art, room_entity, at, format!("{} fell!", pet.name), Color::srgb(1.0, 0.5, 0.45));
+    }
+    // Carried out: its remains are left by the tower door, with anything it
+    // was hoarding.
+    if let Some((hall, r)) = reset.room(ROOM_HALL2) {
+        let near = tower_door_anchor() + Vec2::new(34.0, -26.0);
+        let spot = images.get(&r.collision).and_then(|m| crate::nearest_walkable(near, m)).unwrap_or(near);
+        crate::habits::spawn_remains(&mut reset.commands, hall, &assets, ROOM_HALL2, spot, pet.look);
+        crate::habits::spill_hoard(&mut reset.commands, &coin_art, &mut coin_rng, hall, ROOM_HALL2, spot, pet.hoard);
     }
     tower.respawns.push(Respawn { left: RESPAWN_TIME, pet: pet.clone(), tint: tint.0 });
     if controller.selected_entity == Some(occupant) {
@@ -1561,6 +1573,7 @@ fn entrance_clicked(
     mut rooms: ResMut<Rooms>,
     room_q: Query<&Room>,
     mut cam: Query<&mut CameraController>,
+    mut unlocked: ResMut<UnlockedRooms>,
 ) {
     if press.button != PointerButton::Primary {
         return;
@@ -1599,6 +1612,7 @@ fn entrance_clicked(
     }
     burst(&mut commands, &coin_art, door_tf.translation().truncate(), 1.0);
     burst(&mut commands, &coin_art, floor1_center + entry_spot() + Vec2::new(0.0, 12.0), 1.0);
+    unlocked.0.insert(floor_room(1));
     move_pet(&mut commands, pet_entity, floor1, floor_room(1), entry_spot());
     popup(&mut commands, &art, floor1, entry_spot() + Vec2::new(0.0, 40.0), "Floor 1".into(), Color::WHITE);
     play(&mut commands, &assets, "sfx/deploy.ogg", 0.6);
@@ -1771,8 +1785,8 @@ mod tests {
         assert_eq!(defs.len() as u32, FLOORS + 1);
         let first = defs.iter().find(|d| d.id == floor_room(1)).unwrap();
         assert_eq!(first.description, "Maggots lurk here.");
-        assert_eq!(first.unlocked_with, Some(ROOM_HALL2));
-        assert!(!first.earned);
+        assert_eq!(first.unlocked_with, None);
+        assert!(first.earned && !first.for_sale());
         let twentieth = defs.iter().find(|d| d.id == floor_room(20)).unwrap();
         assert_eq!(twentieth.description, "Maggots, shadows, orbs, brutes and walkers lurk here.");
         assert!(twentieth.earned && !twentieth.for_sale());

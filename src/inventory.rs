@@ -62,11 +62,15 @@ impl Plugin for InventoryPlugin {
             .init_resource::<Tool>()
             .init_resource::<SlotDrag>()
             .init_resource::<Lift>()
+            .init_resource::<CarriedIcon>()
             .add_message::<SlotDropped>()
+            .add_message::<ItemFlight>()
             .add_systems(Startup, setup_inventory)
             .add_systems(
                 Update,
-                (slot_keys, drag_slots, sync_tool, lift_panel, draw_slots, held_cursor).chain().in_set(InventorySet),
+                (slot_keys, drag_slots, sync_tool, lift_panel, draw_slots, held_cursor, launch_flights, fly_items)
+                    .chain()
+                    .in_set(InventorySet),
             )
             .add_observer(slot_pressed);
     }
@@ -76,6 +80,26 @@ impl Plugin for InventoryPlugin {
 /// on what's in hand run after it.
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct InventorySet;
+
+/// Something just stored: its icon flies from `from` (screen px) to slot
+/// `slot`, the way coins fly to the gold counter.
+#[derive(Message, Clone, Copy, Debug)]
+pub struct ItemFlight {
+    pub item: Item,
+    pub from: Vec2,
+    pub slot: usize,
+}
+
+/// An icon on its way into a slot (see [`ItemFlight`]).
+#[derive(Component)]
+struct Flying {
+    from: Vec2,
+    slot: usize,
+    age: f32,
+}
+
+/// How long a stored thing takes to reach its slot.
+const FLIGHT_TIME: f32 = 0.45;
 
 /// A slot dragged and let go somewhere other than another slot.
 #[derive(Message, Clone, Copy, Debug)]
@@ -124,6 +148,10 @@ pub enum Item {
     Food,
     /// A treadmill, put down on the floor.
     Treadmill,
+    /// An empty plate.
+    Plate,
+    /// The fish tank, fish and all.
+    FishTank,
     /// A weapon, armour or a hat for a pet to wear.
     Gear(Gear),
 }
@@ -135,6 +163,8 @@ impl Item {
             Item::Trash => Icon::new("ui/tool_trash.png", Vec2::new(16.0, 16.0)),
             Item::Food => Icon::new("ui/tool_food.png", Vec2::new(22.0, 14.0)),
             Item::Treadmill => Icon::new("ui/item_treadmill.png", Vec2::new(22.0, 16.0)),
+            Item::Plate => Icon::new("obj/plate.png", Vec2::new(22.0, 14.0)),
+            Item::FishTank => Icon::new("ui/item_fish_tank.png", Vec2::new(18.0, 20.0)),
             Item::Gear(g) => g.icon(),
         }
     }
@@ -145,6 +175,8 @@ impl Item {
             Item::Trash => "Trash".into(),
             Item::Food => "Food".into(),
             Item::Treadmill => "Treadmill".into(),
+            Item::Plate => "Empty plate".into(),
+            Item::FishTank => "Fish tank".into(),
             Item::Gear(g) => g.name(),
         }
     }
@@ -156,9 +188,10 @@ impl Item {
         }
     }
 
-    /// Whether it's used up (and so counted) rather than a tool kept for good.
+    /// Whether it's a thing (counted, and stacked with its like) rather than a
+    /// tool kept for good.
     pub fn counted(self) -> bool {
-        matches!(self, Item::Food | Item::Treadmill)
+        !matches!(self, Item::Hand | Item::Trash)
     }
 }
 
@@ -203,17 +236,37 @@ impl Inventory {
     /// the first empty slot (hotbar first). False, and nothing added, if
     /// there's no room.
     pub fn add(&mut self, item: Item, n: u32) -> bool {
-        if let Some(stack) = self.slots.iter_mut().flatten().find(|s| s.item == item && item.counted()) {
-            stack.count += n;
-            return true;
+        self.put(item, n, None).is_some()
+    }
+
+    /// Adds `n` of `item` put down on slot `at`: onto its stack wherever that
+    /// is (things of a kind always stack), else into `at` if that's empty,
+    /// else into the first empty slot. The slot it went to, or `None` (and
+    /// nothing added) if there's no room.
+    pub fn put(&mut self, item: Item, n: u32, at: Option<usize>) -> Option<usize> {
+        if item.counted()
+            && let Some(i) = self.slots.iter().position(|s| s.is_some_and(|s| s.item == item))
+        {
+            self.slots[i].as_mut().unwrap().count += n;
+            return Some(i);
         }
-        match self.slots.iter_mut().find(|s| s.is_none()) {
-            Some(slot) => {
-                *slot = Some(Stack { item, count: n });
-                true
+        let i = at.filter(|&i| self.slots.get(i).is_some_and(Option::is_none)).or_else(|| self.slots.iter().position(Option::is_none))?;
+        self.slots[i] = Some(Stack { item, count: n });
+        Some(i)
+    }
+
+    /// Takes one thing out of slot `i`, emptying it when it was the last.
+    pub fn take_one(&mut self, i: usize) -> Option<Item> {
+        let slot = self.slots.get_mut(i)?;
+        let stack = slot.as_mut()?;
+        let item = stack.item;
+        if item.counted() {
+            stack.count -= 1;
+            if stack.count == 0 {
+                *slot = None;
             }
-            None => false,
         }
+        Some(item)
     }
 
     /// Uses one of the counted item in the selected slot, emptying the slot
@@ -332,7 +385,15 @@ struct DragState {
 pub struct Lift {
     pub open: bool,
     pub amount: f32,
+    /// The cursor is on the panel (or its grip): something let go here goes
+    /// into the inventory.
+    pub hovered: bool,
 }
+
+/// Something from the world being dragged; over the inventory its icon is
+/// shown at the cursor, since the panel covers the world.
+#[derive(Resource, Default)]
+pub struct CarriedIcon(pub Option<Item>);
 
 fn setup_inventory(mut commands: Commands, assets: Res<AssetServer>) {
     let font = TextFont {
@@ -575,12 +636,11 @@ fn sync_tool(inv: Res<Inventory>, mut tool: ResMut<Tool>) {
 }
 
 /// Opens the panel when the cursor reaches the grip at the bottom of the
-/// screen, keeps it open while the cursor is anywhere on it (or a slot is
-/// being dragged), and lifts or drops it to match.
+/// screen, keeps it open while the cursor is anywhere on it, and lifts or
+/// drops it to match.
 fn lift_panel(
     time: Res<Time>,
     windows: Query<&Window>,
-    drag: Res<SlotDrag>,
     mut lift: ResMut<Lift>,
     panel: Query<(&ComputedNode, &UiGlobalTransform), With<InventoryPanel>>,
     mut grip: Query<(&ComputedNode, &UiGlobalTransform, &mut BackgroundColor), With<Grip>>,
@@ -599,7 +659,10 @@ fn lift_panel(
         return;
     };
     let on_grip = below_top(grip_node, grip_tf);
-    lift.open = if lift.open { on_panel || drag.0.is_some_and(|d| d.dragging) } else { on_grip };
+    // A slot dragged up off the panel lets it drop, uncovering the floor to
+    // put the thing down on.
+    lift.open = if lift.open { on_panel } else { on_grip };
+    lift.hovered = on_grip || on_panel;
     grip_bg.set_if_neq(BackgroundColor(if on_grip || lift.open { GRIP_BG_HOT } else { GRIP_BG }));
 
     let target = if lift.open { 1.0 } else { 0.0 };
@@ -674,11 +737,13 @@ fn draw_slots(
 }
 
 /// Shows the held item's icon by the cursor (none for the hand, or over the
-/// inventory).
+/// inventory), or what's being dragged in from the world, over the
+/// inventory.
 fn held_cursor(
     tool: Res<Tool>,
     lift: Res<Lift>,
     drag: Res<SlotDrag>,
+    carried: Res<CarriedIcon>,
     assets: Res<AssetServer>,
     windows: Query<&Window>,
     mut icon: Query<(&mut ImageNode, &mut Node), With<HeldIcon>>,
@@ -687,7 +752,18 @@ fn held_cursor(
         return;
     };
     let cursor = windows.single().ok().and_then(|w| w.cursor_position());
-    let show = !tool.is_hand() && lift.amount == 0.0 && drag.0.is_none();
+    if let (Some(item), true, Some(c)) = (carried.0, lift.hovered, cursor) {
+        let icon = item.icon();
+        icon.apply(&mut image, &assets);
+        let size = icon.shown();
+        node.width = Val::Px(size.x);
+        node.height = Val::Px(size.y);
+        node.display = Display::Flex;
+        node.left = Val::Px(c.x - size.x / 2.0);
+        node.top = Val::Px(c.y - size.y / 2.0);
+        return;
+    }
+    let show = !tool.is_hand() && lift.amount == 0.0 && drag.0.is_none() && carried.0.is_none();
     let (Some(cursor), true) = (cursor, show) else {
         if node.display != Display::None {
             node.display = Display::None;
@@ -704,9 +780,82 @@ fn held_cursor(
     node.top = Val::Px(cursor.y + CURSOR_ICON_OFFSET.y);
 }
 
+/// Sends off an icon for each [`ItemFlight`].
+fn launch_flights(mut commands: Commands, assets: Res<AssetServer>, mut flights: MessageReader<ItemFlight>) {
+    for flight in flights.read() {
+        let icon = flight.item.icon();
+        let size = icon.shown();
+        let mut image = ImageNode::new(assets.load(icon.path));
+        image.rect = icon.rect;
+        commands.spawn((
+            image,
+            Node {
+                position_type: PositionType::Absolute,
+                width: Val::Px(size.x),
+                height: Val::Px(size.y),
+                left: Val::Px(flight.from.x - size.x / 2.0),
+                top: Val::Px(flight.from.y - size.y / 2.0),
+                ..default()
+            },
+            GlobalZIndex(40),
+            Pickable::IGNORE,
+            Flying { from: flight.from, slot: flight.slot, age: 0.0 },
+        ));
+    }
+}
+
+/// Flies stored things into their slots along an arc, shrinking a little as
+/// they land.
+fn fly_items(
+    mut commands: Commands,
+    time: Res<Time>,
+    slots: Query<(&Slot, &UiGlobalTransform, &ComputedNode)>,
+    mut flying: Query<(Entity, &mut Flying, &mut Node, &ComputedNode)>,
+) {
+    for (e, mut f, mut node, computed) in &mut flying {
+        f.age += time.delta_secs();
+        let Some((_, tf, slot_node)) = slots.iter().find(|(s, _, _)| s.0 == f.slot) else {
+            commands.entity(e).despawn();
+            continue;
+        };
+        let to = tf.translation * slot_node.inverse_scale_factor();
+        let t = (f.age / FLIGHT_TIME).min(1.0);
+        let ease = t * t * (3.0 - 2.0 * t);
+        let lift = (f.from.distance(to) * 0.3).min(80.0) * (1.0 - (2.0 * t - 1.0).powi(2));
+        let at = f.from.lerp(to, ease) - Vec2::Y * lift;
+        let size = computed.size() * computed.inverse_scale_factor();
+        node.left = Val::Px((at.x - size.x / 2.0).round());
+        node.top = Val::Px((at.y - size.y / 2.0).round());
+        if t >= 1.0 {
+            commands.entity(e).despawn();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn things_of_a_kind_stack_wherever_they_are_put() {
+        let mut inv = Inventory::default();
+        // Onto the food already in slot 1, not the empty slot it was put on.
+        assert_eq!(inv.put(Item::Food, 1, Some(12)), Some(1));
+        assert_eq!(inv.count(Item::Food), 2);
+        // Something new goes where it was put, if that's free...
+        assert_eq!(inv.put(Item::FishTank, 1, Some(12)), Some(12));
+        // ...or the first free slot if not.
+        assert_eq!(inv.put(Item::Plate, 1, Some(0)), Some(3));
+        let sword = Item::Gear(crate::gear::Gear { kind: crate::gear::GearKind::Sword, tier: 2 });
+        inv.add(sword, 1);
+        inv.add(sword, 1);
+        assert_eq!(inv.count(sword), 2);
+        assert_eq!(inv.slots.iter().flatten().filter(|s| s.item == sword).count(), 1);
+        assert_eq!(inv.take_one(4), Some(sword));
+        assert_eq!(inv.count(sword), 1);
+        assert_eq!(inv.take_one(4), Some(sword));
+        assert_eq!(inv.slots[4], None);
+    }
 
     #[test]
     fn a_new_game_has_the_hand_one_food_and_the_trash() {

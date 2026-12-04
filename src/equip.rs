@@ -17,7 +17,7 @@ use bevy::sprite::Anchor;
 
 use crate::animation::SpriteAnimator;
 use crate::gear::{ANCHORS, Gear, GearKind, GearSlot, HeadPoint, look_index, overlay_cell};
-use crate::inventory::{Icon, Inventory, InventorySet, Item, Slot, SlotDropped, Stack, Tool};
+use crate::inventory::{Icon, Inventory, InventorySet, Item, ItemFlight, Slot, SlotDropped, Stack, Tool};
 use crate::room::{RoomId, Rooms};
 use crate::rts::{RtsController, RtsSelected, SelectionIndicator, deselect};
 use crate::tower::floor_of;
@@ -37,7 +37,6 @@ const DRAG_START: f32 = 5.0;
 const TIP_BG: Color = Color::srgba(0.16, 0.12, 0.08, 0.92);
 const TIP_BORDER: Color = Color::srgb(0.55, 0.42, 0.2);
 const TIP_TEXT: Color = Color::srgb(0.93, 0.9, 0.85);
-const TIP_OFFSET: Vec2 = Vec2::new(14.0, 18.0);
 
 /// Draw order on a pet: armour over it, the hat over that, the weapon on top.
 const ARMOUR_Z: f32 = 0.01;
@@ -308,6 +307,7 @@ fn drag_equipment(
     inv_slots: Query<(&Slot, &Hovered)>,
     mut pets: Query<&mut VirtualPet>,
     mut icon: Query<(&mut ImageNode, &mut Node), With<EquipDragIcon>>,
+    mut flights: MessageWriter<ItemFlight>,
 ) {
     let cursor = windows.single().ok().and_then(|w| w.cursor_position());
     let Ok((mut image, mut node)) = icon.single_mut() else {
@@ -352,13 +352,11 @@ fn drag_equipment(
     let took_off = if !state.dragging {
         inv.add(Item::Gear(gear), 1)
     } else if let Some((target, _)) = inv_slots.iter().find(|(_, h)| h.0) {
-        match inv.slots.get(target.0).copied() {
-            Some(None) => {
-                inv.slots[target.0] = Some(Stack { item: Item::Gear(gear), count: 1 });
-                true
-            }
-            // Gear for the same slot: swap them.
-            Some(Some(Stack { item: Item::Gear(other), .. })) if other.kind.slot() == state.slot => {
+        match inv.slots.get(target.0).copied().flatten() {
+            // Gear for the same slot, and the only one of it: swap them.
+            Some(Stack { item: Item::Gear(other), count: 1 })
+                if other.kind.slot() == state.slot && inv.count(Item::Gear(gear)) == 0 =>
+            {
                 inv.slots[target.0] = Some(Stack { item: Item::Gear(gear), count: 1 });
                 if let Ok(mut pet) = pets.get_mut(owner) {
                     pet.gear.set(state.slot, Some(other));
@@ -366,7 +364,18 @@ fn drag_equipment(
                 play(&mut commands, &assets, "sfx/take.ogg");
                 return;
             }
-            _ => false,
+            // Anything else: onto its stack, or the slot if that's free.
+            _ => match inv.put(Item::Gear(gear), 1, Some(target.0)) {
+                Some(went) => {
+                    if went != target.0
+                        && let Some(c) = cursor
+                    {
+                        flights.write(ItemFlight { item: Item::Gear(gear), from: c, slot: went });
+                    }
+                    true
+                }
+                None => false,
+            },
         }
     } else if let Some(other) = pet_under_cursor(&hover, &pets).filter(|e| *e != owner) {
         // Handed to another pet, who hands back what it had there.
@@ -390,17 +399,19 @@ fn drag_equipment(
     }
 }
 
-/// Puts `gear` from inventory slot `from` on `pet`; what it replaces goes
-/// back into that slot.
+/// Puts one `gear` from inventory slot `from` on `pet`; what it replaces goes
+/// onto its stack, or into that slot if it's left empty.
 fn put_on(inv: &mut Inventory, from: usize, pet: &mut VirtualPet, gear: Gear) {
-    let old = pet.gear.equip(gear);
-    if let Some(slot) = inv.slots.get_mut(from) {
-        *slot = old.map(|g| Stack { item: Item::Gear(g), count: 1 });
+    if inv.take_one(from) != Some(Item::Gear(gear)) {
+        return;
+    }
+    if let Some(old) = pet.gear.equip(gear) {
+        inv.put(Item::Gear(old), 1, Some(from));
     }
     info!("{} put on the {}", pet.name, gear.name());
 }
 
-/// Gear dragged out of the inventory onto a pet, or onto its slot in the
+/// Gear dragged out of the inventory onto a pet, or onto any slot of its
 /// gear panel, goes on.
 fn dropped_on_pets(
     mut commands: Commands,
@@ -416,12 +427,9 @@ fn dropped_on_pets(
         let Some(gear) = inv.slots.get(drop.slot).copied().flatten().and_then(|s| s.item.gear()) else {
             continue;
         };
+        // Any of the panel's slots takes any gear: it goes where it's worn.
         let target = match equip_slots.iter().find(|(_, h)| h.0) {
-            Some((slot, _)) if slot.0 == gear.kind.slot() => shown.0,
-            Some(_) => {
-                play(&mut commands, &assets, "sfx/blocked.ogg");
-                continue;
-            }
+            Some(_) => shown.0,
             None => pet_under_cursor(&hover, &pets),
         };
         let Some(mut pet) = target.and_then(|e| pets.get_mut(e).ok()) else {
@@ -510,16 +518,9 @@ fn gear_tooltip(
     if let Ok(mut text) = line.single_mut() {
         text.set_if_neq(Text::new(about));
     }
-    // Beside the cursor, kept on screen (above it, near the bottom).
     let size = computed.size() * computed.inverse_scale_factor();
     let screen = window.map_or(Vec2::new(640.0, 480.0), |w| w.size());
-    let mut at = cursor + TIP_OFFSET;
-    if at.x + size.x > screen.x - 2.0 {
-        at.x = (screen.x - size.x - 2.0).max(2.0);
-    }
-    if at.y + size.y > screen.y - 2.0 {
-        at.y = cursor.y - size.y - 6.0;
-    }
+    let at = crate::tooltip::place(cursor, size, screen);
     node.display = Display::Flex;
     node.left = Val::Px(at.x.round());
     node.top = Val::Px(at.y.round());

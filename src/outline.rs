@@ -53,7 +53,7 @@ pub struct Outline(pub Color);
 
 /// The child sprite that draws an [`Outline`].
 #[derive(Component)]
-struct OutlineSprite;
+pub struct OutlineSprite;
 
 /// Outline images by the image they outline.
 #[derive(Resource, Default)]

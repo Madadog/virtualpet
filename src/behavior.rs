@@ -100,6 +100,12 @@ impl Plugin for EconomyPlugin {
 /// otherwise a pet that isn't full eats from a stocked plate next to it. A
 /// runner with nowhere else to go steps onto the middle of the belt. Then the
 /// pet's stats tick.
+/// Food units a pet must be able to eat before it starts a meal, and below
+/// which it's had enough (the last crumbs of a meal would never quite fill
+/// it, with energy draining all the while).
+const PECKISH: f32 = 1.0;
+const FULL: f32 = 0.02;
+
 pub fn pet_behavior(
     time: Res<Time>,
     mut pets: Query<(
@@ -123,7 +129,8 @@ pub fn pet_behavior(
         treadmill.in_use = false;
     }
     for (mut pet_tf, pet_room, mut pet, mut activity, nav) in &mut pets {
-        *activity = decide(dt, &mut pet_tf, pet_room, &mut pet, nav, &mut plates, &mut treadmills);
+        let was_eating = *activity == PetActivity::Eating;
+        *activity = decide(dt, &mut pet_tf, pet_room, &mut pet, nav, was_eating, &mut plates, &mut treadmills);
         pet.tick(dt, *activity == PetActivity::Running);
     }
 }
@@ -134,6 +141,7 @@ fn decide(
     pet_room: &RoomId,
     pet: &mut VirtualPet,
     nav: Option<&NavigationDestination>,
+    was_eating: bool,
     plates: &mut Query<(&Transform, &RoomId, &mut Plate), (Without<CarriedByCursor>, Without<VirtualPet>)>,
     treadmills: &mut Query<(&Transform, &RoomId, &mut Treadmill), (Without<CarriedByCursor>, Without<VirtualPet>)>,
 ) -> PetActivity {
@@ -164,9 +172,10 @@ fn decide(
         }
     }
 
-    // Full pets leave the food alone.
+    // Full pets leave the food alone, and one that's only a little peckish
+    // doesn't start a meal (but finishes one it's started).
     let appetite = pet.appetite();
-    if appetite <= 0.0 {
+    if appetite <= FULL || (!was_eating && appetite < PECKISH) {
         return PetActivity::Idle;
     }
     for (tf, room, mut plate) in plates.iter_mut() {
@@ -418,7 +427,6 @@ mod tests {
             ground_z: 0.4,
             origin: Vec2::ZERO,
             grab_offset: Vec2::ZERO,
-            color: Color::WHITE,
         };
         // Both are being dragged right past the pet.
         app.world_mut()

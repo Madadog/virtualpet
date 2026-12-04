@@ -26,8 +26,6 @@ const TIP_TEXT: Color = Color::srgb(0.93, 0.9, 0.85);
 const TIP_OK: Color = Color::srgb(0.55, 0.95, 0.5);
 const TIP_NO: Color = Color::srgb(1.0, 0.45, 0.4);
 const TIP_HINT: Color = Color::srgb(0.7, 0.68, 0.64);
-/// Gap between the cursor and the tooltip, in screen px.
-const TIP_OFFSET: Vec2 = Vec2::new(14.0, 18.0);
 const TIP_WIDTH: f32 = 230.0;
 
 pub struct UnlockPlugin;
@@ -174,8 +172,10 @@ fn dimmed_room_clicked(
     mut denied: ResMut<Denied>,
     mut rooms: ResMut<Rooms>,
     mut cam: Query<&mut CameraController>,
+    drag: Res<crate::room::CameraDrag>,
 ) {
-    if click.button != PointerButton::Primary {
+    // A drag across a dimmed room pans the camera rather than going there.
+    if click.button != PointerButton::Primary || drag.panned {
         return;
     }
     let Ok((&id, overlay_tf)) = overlays.get(click.entity) else {
@@ -340,16 +340,10 @@ fn update_tooltip(
         t.set_if_neq(Text::new(line.clone()));
         c.set_if_neq(TextColor(color));
     }
-    // Next to the cursor, flipped to the other side near the window's right
-    // and bottom edges; shaking while a purchase is refused.
+    // Up and left of the cursor (see [`crate::tooltip::place`]); shaking
+    // while a purchase is refused.
     let size = computed.size() * computed.inverse_scale_factor();
-    let mut pos = cursor + TIP_OFFSET;
-    if pos.x + size.x > window.x {
-        pos.x = cursor.x - TIP_OFFSET.x - size.x;
-    }
-    if pos.y + size.y > window.y {
-        pos.y = cursor.y - TIP_OFFSET.y - size.y;
-    }
+    let pos = crate::tooltip::place(cursor, size, window);
     let shake = if denied.0 > 0.0 { (denied.0 * 60.0).sin() * 3.0 } else { 0.0 };
     let (left, top) = (Val::Px((pos.x + shake).round()), Val::Px(pos.y.round()));
     if node.display != Display::Flex || node.left != left || node.top != top {

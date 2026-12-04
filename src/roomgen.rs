@@ -3,15 +3,20 @@
 //! rooms (`bg/room1.png`).
 //!
 //! A [`RoomShape`] is a back wall `back_width` x `wall_height` pixels, seen
-//! straight on, with a floor `depth` pixels deep in front of it. The side
-//! walls and the floor's side edges slope at 45 degrees from the back wall's
-//! bottom corners to the image's bottom corners, so the image is
+//! straight on, with a floor `depth` pixels deep in front of it. The floor's
+//! side edges slope at 45 degrees from the back wall's bottom corners to the
+//! image's bottom corners, and the side walls stand on them, their tops
+//! sloping the same way from the back wall's top corners (like the slanted
+//! doors), so the image is
 //! `back_width + 2 * depth` wide and `wall_height + depth + 2` tall:
 //!
 //! ```text
 //!  x=0     depth           depth+back_width
-//!  |  side |   back wall    | side |
-//!  |  wall |                | wall |
+//!  |       +----------------+      |  <- y = 0
+//!  |     / |   back wall    | \    |
+//!  |   /   |                |   \  |
+//!  | / side|                |side \|  <- y = depth
+//!  | wall  |                |  wall|
 //!  |       +----------------+      |  <- y = wall_height (the floor starts)
 //!  |      /   floor boards   \     |
 //!  |    /                      \   |
@@ -138,10 +143,13 @@ impl RoomShape {
             Region::Outside
         } else if y >= wh && x + y >= self.diagonal() && mx + y >= self.diagonal() {
             Region::Floor
-        } else if x < d && x + y < self.diagonal() {
+        } else if x < d && x + y < self.diagonal() && x + y >= d {
             Region::LeftWall
-        } else if mx < d && mx + y < self.diagonal() {
+        } else if mx < d && mx + y < self.diagonal() && mx + y >= d {
             Region::RightWall
+        } else if x < d || mx < d {
+            // Above a side wall's sloping top.
+            Region::Outside
         } else if y < wh {
             Region::BackWall
         } else {
@@ -170,6 +178,12 @@ impl RoomShape {
         let mx = size.x - 1 - x;
         let on_floor_edge = y >= wh && (x + y == self.diagonal() || mx + y == self.diagonal());
         let back_outline = (x == d || x == d + bw - 1 || y == 0) && x >= d && x < d + bw && y <= wh;
+        // The side walls' tops slope with the floor's edges below them, so a
+        // side wall is as tall all along as the back wall; their outer edges
+        // run down the image's sides.
+        let side_top = (x < d && x + y == d) || (mx < d && mx + y == d);
+        let side_edge = (x == 0 || mx == 0) && y >= d && y < self.diagonal();
+        let back_outline = back_outline || side_top || side_edge;
         let board = y >= wh && boards.contains(&y) && self.region(x, y) == Region::Floor;
         on_floor_edge || back_outline || board
     }
@@ -380,7 +394,10 @@ mod tests {
             assert!(!opaque(&map, 0, size.y - 2));
             assert!(shape.is_line(0, (wh + d) as i32, &shape.board_rows()), "floor edge missing");
             assert!(opaque(&bg, size.x / 2, 1));
-            assert!(opaque(&bg, 1, 1), "side wall missing");
+            assert!(opaque(&bg, 1, d + 1), "side wall missing");
+            assert!(opaque(&bg, size.x - 2, d + 1), "side wall missing");
+            // Above a side wall's sloping top there's nothing.
+            assert!(!opaque(&bg, 1, 1) && !opaque(&bg, size.x - 2, 1), "side wall too tall");
         }
     }
 

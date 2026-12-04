@@ -29,14 +29,14 @@ const BASE_DAMAGE: f32 = 6.0;
 const DAMAGE_GROWTH: f32 = 1.12;
 
 /// Energy lost per second just by being awake, and extra per second running.
-const ENERGY_DRAIN: f32 = 0.25;
+const ENERGY_DRAIN: f32 = 0.06;
 const RUN_DRAIN: f32 = 1.0;
 /// Energy and happiness one unit of food gives.
 pub const ENERGY_PER_FOOD: f32 = 12.5;
 const HAPPY_PER_FOOD: f32 = 3.0;
 /// Health lost per second with no energy, and regained per second while the
 /// pet has more than [`WELL_FED`] energy.
-const STARVING: f32 = 1.0;
+const STARVING: f32 = 0.25;
 const HEALING: f32 = 0.25;
 const WELL_FED: f32 = 50.0;
 /// Happiness: steady fade, extra while running and while tired, and a gain
@@ -103,6 +103,9 @@ pub struct VirtualPet {
     /// What it's wearing.
     #[serde(default)]
     pub gear: Equipment,
+    /// Gold it has picked up and is keeping (see [`crate::habits`]).
+    #[serde(default)]
+    pub hoard: f32,
 }
 
 fn full() -> f32 {
@@ -130,6 +133,7 @@ impl VirtualPet {
             level: 1,
             xp: 0,
             gear: Equipment::default(),
+            hoard: 0.0,
         }
     }
 
@@ -251,12 +255,13 @@ mod tests {
     fn starving_costs_health_and_rest_restores_it() {
         let mut pet = VirtualPet::new("A", PetLook::Girl);
         pet.energy = 0.0;
-        pet.tick(30.0, false);
-        assert_eq!(pet.health, 70.0);
+        pet.tick(40.0, false);
+        assert_eq!(pet.health, STAT_MAX - STARVING * 40.0);
         assert!(!pet.can_run() || pet.energy > 0.0);
         pet.eat(8.0);
+        let starved = pet.health;
         pet.tick(10.0, false);
-        assert!(pet.health > 70.0, "health didn't recover once fed");
+        assert!(pet.health > starved, "health didn't recover once fed");
     }
 
     #[test]
