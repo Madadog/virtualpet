@@ -13,14 +13,15 @@ use crate::rts::{NavigationDestination, RtsController, RtsPlugin, Selectable};
 use crate::automation::{Action, AutomationActive, ScenarioPlugin, ScreenshotPlugin};
 use crate::behavior::{
     BeltFrames, EconomyPlugin, FoodPellets, PLATE_FOOD, PetActivity, Plate, Treadmill, pet_behavior,
-    seek_food,
+    seek_food, seek_treadmill,
 };
 use crate::fish::{FRONT_Z, FishPlugin, fish_bundle};
 use crate::gold::{GoldPlugin, READOUT_SIZE, gold_readout};
 use crate::outline::OutlinePlugin;
 use crate::save::SavePlugin;
 use crate::unlock::{UnlockPlugin, UnlockedRooms};
-use crate::virtualpet::VirtualPet;
+use crate::tools::{Tool, ToolPlugin};
+use crate::virtualpet::{PetLook, VirtualPet};
 
 mod animation;
 mod automation;
@@ -34,7 +35,9 @@ mod roomgen;
 mod rts;
 mod save;
 mod stage;
+mod petcard;
 mod talksim;
+mod tools;
 mod unlock;
 mod virtualpet;
 
@@ -47,6 +50,8 @@ pub(crate) const ROOM_HALL: RoomId = RoomId(3);
 const ROOM_NOOK: RoomId = RoomId(4);
 const ROOM_DEN: RoomId = RoomId(5);
 const ROOM_PARLOUR: RoomId = RoomId(6);
+/// Where everything the player throws away ends up.
+pub(crate) const ROOM_TRASH: RoomId = RoomId(7);
 
 /// Where the home's fish tank stands (room-local, base of the tank). It used to
 /// be painted into the background; save migration also uses this spot.
@@ -78,6 +83,8 @@ fn main() {
         OutlinePlugin,
         FishPlugin,
         UnlockPlugin,
+        ToolPlugin,
+        petcard::PetCardPlugin,
     ))
     .insert_resource(ClearColor(Color::srgb(0.9, 0.9, 0.9)))
     .insert_resource(Cursor {
@@ -85,13 +92,12 @@ fn main() {
         max_weight: 5,
     })
     .add_systems(Startup, setup)
-    .add_systems(Update, update_pet_visuals)
     .add_systems(Update, (handle_click, (carry_follow_cursor, carry_release).chain()))
     .add_systems(
         FixedUpdate,
         // seek_food sets destinations; movement consumes them; pet_behavior then
         // acts on where pets ended up (eating/running) and animate_walk reflects it.
-        (seek_food, sprite_movement, pet_behavior, animate_walk, tick_animations).chain(),
+        (seek_food, seek_treadmill, sprite_movement, pet_behavior, animate_walk, tick_animations).chain(),
     )
     .add_observer(testevent)
     .add_observer(carry_on_press);
@@ -119,6 +125,7 @@ fn scenario(name: &str) -> Vec<Action> {
             Action::Wait(60),
             Action::Shot("02_overview"),
             Action::Overview(false),
+            Action::Wait(40),
             Action::GiveGold(1000.0),
             Action::CursorToDoor(ROOM_HOME, ROOM_HALL),
             Action::Click,
@@ -171,6 +178,85 @@ fn scenario(name: &str) -> Vec<Action> {
             Action::Wait(5),
             Action::Exit,
         ],
+        // The tool menu: put down a plate with the food tool, throw it and
+        // Biscuit away with the trash tool, then throw the plate away again
+        // from the Trash room, for good.
+        "tools" => vec![
+            Action::WaitReady,
+            Action::Wait(30),
+            Action::CursorToTool(Tool::Food),
+            Action::Click,
+            Action::CursorTo(ROOM_HOME, Vec2::new(-10.0, -80.0)),
+            Action::Wait(4),
+            Action::Shot("80_food_tool"),
+            Action::Click,
+            Action::Wait(10),
+            Action::Shot("81_plate_placed"),
+            Action::CursorToTool(Tool::Trash),
+            Action::Click,
+            Action::CursorTo(ROOM_HOME, Vec2::new(-10.0, -78.0)),
+            Action::Wait(2),
+            Action::Click,
+            Action::Wait(2),
+            Action::CursorToPet("Biscuit", Vec2::new(0.0, 12.0)),
+            Action::Wait(2),
+            Action::Click,
+            Action::Wait(8),
+            Action::Shot("82_trashed"),
+            Action::Focus(ROOM_TRASH),
+            Action::Wait(40),
+            Action::Shot("83_trash_room"),
+            Action::CursorToItemIn(ROOM_TRASH, CarriableKind::Plate, Vec2::new(0.0, 2.0)),
+            Action::Wait(2),
+            Action::Click,
+            Action::Wait(8),
+            Action::Shot("84_gone_for_good"),
+            Action::SetTool(Tool::Hand),
+            Action::Save,
+            Action::Wait(10),
+            Action::Load,
+            Action::Wait(60),
+            Action::Shot("85_trash_loaded"),
+            Action::Wait(5),
+            Action::Exit,
+        ],
+        // Stat cards on a hovered and a selected pet, every pet's look, and
+        // the camera stopping at the edge of the open rooms.
+        "pets" => vec![
+            Action::WaitReady,
+            Action::Wait(30),
+            Action::CursorToPet("Biscuit", Vec2::new(0.0, 10.0)),
+            Action::Wait(4),
+            Action::Shot("90_hover_card"),
+            Action::Click,
+            Action::CursorToPet("Pochi", Vec2::new(0.0, 12.0)),
+            Action::Wait(4),
+            Action::Shot("91_selected_and_hovered"),
+            // Edge-pan right for a while: the view stops past the start room.
+            Action::CursorToScreen(Vec2::new(1022.0, 384.0)),
+            Action::Wait(150),
+            Action::Shot("92_pan_limit"),
+            Action::CursorToScreen(Vec2::new(500.0, 384.0)),
+            Action::Overview(true),
+            Action::Wait(60),
+            Action::Shot("93_overview_unlocked"),
+            Action::UnlockAll,
+            Action::Wait(60),
+            Action::Shot("94_overview_all"),
+            Action::Overview(false),
+            Action::Focus(ROOM_OUTSIDE),
+            Action::Wait(40),
+            Action::CursorToPet("Mochi", Vec2::new(0.0, 12.0)),
+            Action::Wait(4),
+            Action::Shot("95_mochi"),
+            Action::Focus(ROOM_GYM),
+            Action::Wait(40),
+            Action::CursorToPet("Tama", Vec2::new(0.0, 12.0)),
+            Action::Wait(4),
+            Action::Shot("96_tama"),
+            Action::Wait(5),
+            Action::Exit,
+        ],
         // Start scene: a hungry pet walks to the plate and eats.
         "economy" => vec![
             Action::WaitReady,
@@ -180,7 +266,7 @@ fn scenario(name: &str) -> Vec<Action> {
             Action::Exit,
         ],
         // Go through the door to the gym, then click the dimmed start room to
-        // go back; clicking the locked hallway does nothing.
+        // go back.
         "focus" => vec![
             Action::WaitReady,
             Action::Wait(40),
@@ -193,11 +279,6 @@ fn scenario(name: &str) -> Vec<Action> {
             Action::Click,
             Action::Wait(40),
             Action::Shot("31_home_refocused"),
-            // The bottom edge of the hallway, above the start room.
-            Action::CursorTo(ROOM_HALL, Vec2::new(100.0, -56.0)),
-            Action::Click,
-            Action::Wait(40),
-            Action::Shot("32_hall_stays_locked"),
             Action::Wait(5),
             Action::Exit,
         ],
@@ -353,10 +434,8 @@ pub enum CarriableKind {
     FishTank,
 }
 
-/// A pet's authored (un-tinted) sprite colour. Hunger temporarily reddens the
-/// displayed colour (see [`update_pet_visuals`]); keeping the base here lets that
-/// tint be recomputed cleanly each frame instead of compounding, and lets saves
-/// store the real colour rather than a momentary hunger tint.
+/// A pet's sprite colour (white for the plain art). Saves store it, so a pet
+/// can be given a tint that sticks.
 #[derive(Clone, Copy, Debug, Component)]
 pub struct BaseTint(pub Color);
 
@@ -410,6 +489,20 @@ fn den_shape() -> RoomShape {
 fn parlour_shape() -> RoomShape {
     RoomShape::new(150, 104, 40, RoomStyle::from_seed(6))
 }
+pub(crate) fn trash_shape() -> RoomShape {
+    RoomShape::new(
+        130,
+        84,
+        36,
+        RoomStyle {
+            wall: [208, 206, 198],
+            floor: [164, 160, 150],
+            line: [140, 138, 130],
+            pattern: WallPattern::Dots(6),
+            wainscot: true,
+        },
+    )
+}
 
 /// Authored rooms: what the player is told about them, their art, and the
 /// entities each contains. The first is where a new game starts and anchors the
@@ -447,6 +540,10 @@ fn world_rooms() -> Vec<RoomDef> {
         generated(ROOM_DEN, "Den", "A comfy, middling room. Empty for now.", 200, den_shape()),
         generated(ROOM_PARLOUR, "Parlour", "A big, airy room. Empty for now.", 350, parlour_shape()),
         RoomDef {
+            starts_unlocked: true,
+            ..generated(ROOM_TRASH, "Trash", "Everything you throw away ends up here.", 0, trash_shape())
+        },
+        RoomDef {
             id: ROOM_OUTSIDE,
             name: "Outside",
             description: "Fresh air, sunshine and Mochi.",
@@ -471,6 +568,7 @@ fn world_links() -> Vec<DoorLink> {
         // The start room sits under the hallway's right half, beside the gym.
         link(ROOM_HOME, HOME_BACK_DOOR, Wall::Back, ROOM_HALL, hall.front_door(60.0), Wall::Front),
         link(ROOM_HALL, hall.right_door(), Wall::Right, ROOM_OUTSIDE, OUTSIDE_LEFT_DOOR, Wall::Left),
+        link(ROOM_HALL, hall.left_door(), Wall::Left, ROOM_TRASH, trash_shape().right_door(), Wall::Right),
     ];
     // The three rooms upstairs stand side by side along the hallway, each
     // over its door.
@@ -486,27 +584,34 @@ fn world_links() -> Vec<DoorLink> {
     links
 }
 
+/// The starting pets, in the order they take their looks ([`PetLook::nth`]).
+pub(crate) const PET_NAMES: [&str; 4] = ["Pochi", "Tama", "Mochi", "Biscuit"];
+
+pub(crate) fn starting_pet(n: usize) -> VirtualPet {
+    VirtualPet::new(PET_NAMES[n], PetLook::nth(n))
+}
+
+/// Where Biscuit the dog starts, in the start room.
+pub(crate) const DOG_POS: Vec2 = Vec2::new(-75.0, -62.0);
+
 fn populate_home(commands: &mut Commands, asset_server: &AssetServer, room: Entity, id: RoomId) {
     // Pochi starts hungry, so she heads straight for the plate and eats.
-    let mut pochi = VirtualPet::new("Pochi".to_string());
-    pochi.hunger = 9.0;
-    spawn_character(commands, room, asset_server, id, pochi, Vec2::new(-30.0, -55.0), Color::srgb(0.6, 0.8, 1.0));
+    let mut pochi = starting_pet(0);
+    pochi.energy = 20.0;
+    spawn_character(commands, room, asset_server, id, pochi, Vec2::new(-30.0, -55.0), Color::WHITE);
+    spawn_character(commands, room, asset_server, id, starting_pet(3), DOG_POS, Color::WHITE);
     spawn_item(commands, room, asset_server, id, CarriableKind::Plate, Vec2::new(30.0, -65.0), PLATE_FOOD);
     spawn_item(commands, room, asset_server, id, CarriableKind::FishTank, FISH_TANK_POS, 0.0);
 }
 
+/// Where the gym's plate stands, for runners to refuel.
+const GYM_PLATE_POS: Vec2 = Vec2::new(-55.0, -62.0);
+
 fn populate_gym(commands: &mut Commands, asset_server: &AssetServer, room: Entity, id: RoomId) {
     // Tama stands on the treadmill, running for gold.
     spawn_item(commands, room, asset_server, id, CarriableKind::Treadmill, GYM_TREADMILL_POS, 0.0);
-    spawn_character(
-        commands,
-        room,
-        asset_server,
-        id,
-        VirtualPet::new("Tama".to_string()),
-        GYM_TREADMILL_POS,
-        Color::srgb(1.0, 0.8, 0.6),
-    );
+    spawn_item(commands, room, asset_server, id, CarriableKind::Plate, GYM_PLATE_POS, PLATE_FOOD);
+    spawn_character(commands, room, asset_server, id, starting_pet(1), GYM_TREADMILL_POS, Color::WHITE);
 }
 
 /// The gym's gold readout, high on the middle of its back wall.
@@ -518,15 +623,7 @@ fn decorate_gym(commands: &mut Commands, _: &AssetServer, room: Entity, _: RoomI
 }
 
 fn populate_outside(commands: &mut Commands, asset_server: &AssetServer, room: Entity, id: RoomId) {
-    spawn_character(
-        commands,
-        room,
-        asset_server,
-        id,
-        VirtualPet::new("Mochi".to_string()),
-        Vec2::new(0.0, -40.0),
-        Color::srgb(0.8, 1.0, 0.7),
-    );
+    spawn_character(commands, room, asset_server, id, starting_pet(2), Vec2::new(0.0, -40.0), Color::WHITE);
 }
 
 fn setup(
@@ -590,6 +687,8 @@ pub(crate) fn spawn_character(
     local_pos: Vec2,
     tint: Color,
 ) {
+    let frame = |name: &str| asset_server.load(format!("obj/{}_{name}.png", pet.look.sprite_prefix()));
+    let (idle, walk) = (vec![frame("idle1"), frame("idle2")], vec![frame("walk1"), frame("walk2")]);
     commands.spawn((
         Sprite {
             color: tint,
@@ -604,21 +703,11 @@ pub(crate) fn spawn_character(
         // Sprites are not pickable unless they carry `Pickable`; without this the
         // click/hover observers never fire.
         Pickable::default(),
+        // Hover shows the pet's stat card.
+        bevy::picking::hover::Hovered::default(),
         SpriteAnimator::new(vec![
-            SpriteAnimation::new(
-                0.5,
-                vec![
-                    asset_server.load("obj/girl_idle1.png"),
-                    asset_server.load("obj/girl_idle2.png"),
-                ],
-            ),
-            SpriteAnimation::new(
-                0.3,
-                vec![
-                    asset_server.load("obj/girl_walk1.png"),
-                    asset_server.load("obj/girl_walk2.png"),
-                ],
-            ),
+            SpriteAnimation::new(0.5, idle),
+            SpriteAnimation::new(0.3, walk),
         ]),
         pet,
         room_id,
@@ -727,7 +816,7 @@ pub(crate) fn spawn_item(
 /// collision map. The map is centered on the room origin like the background;
 /// local `+y` is up while image `+y` is down. Points outside the map are not
 /// walkable.
-fn is_walkable(pos: Vec2, collision: &Image) -> bool {
+pub(crate) fn is_walkable(pos: Vec2, collision: &Image) -> bool {
     let w = collision.width() as f32;
     let h = collision.height() as f32;
     let px = pos.x + w / 2.0;
@@ -927,10 +1016,15 @@ fn carry_on_press(
     rooms: Res<Rooms>,
     room_q: Query<&room::Room>,
     items: Query<(&Carriable, &RoomId, &Transform, &Sprite), Without<CarriedByCursor>>,
+    tool: Option<Res<Tool>>,
 ) {
     // A single click fires a press for every entity under the pointer (and
-    // their ancestors), so only act when it targets something liftable.
-    if press.button != PointerButton::Primary || cursor.carrying.is_some() {
+    // their ancestors), so only act when it targets something liftable. Only
+    // the hand picks things up.
+    if press.button != PointerButton::Primary
+        || cursor.carrying.is_some()
+        || tool.is_some_and(|t| *t != Tool::Hand)
+    {
         return;
     }
     let target = press.entity;
@@ -1042,26 +1136,6 @@ fn testevent(
     // The click is in world space; the selected pet navigates in its room's
     // local space, so rebase the destination onto the room centre.
     nav.0 = Some(trigger.event().pos - room_center(&rooms, &room_q, room_id));
-}
-
-fn update_pet_visuals(
-    time: Res<Time>,
-    mut pet_query: Query<(&mut VirtualPet, &BaseTint, &mut Sprite)>,
-) {
-    for (mut pet, base, mut sprite) in &mut pet_query {
-        pet.update_stats(time.delta_secs());
-
-        // Higher hunger = hungrier (time raises it, eating lowers it). A hungry
-        // pet reddens; a fed one returns to its base colour. Always recomputed
-        // from `base` so the tint never compounds frame to frame.
-        sprite.color = if pet.hunger > 8.0 {
-            Color::srgb(1.0, 0.2, 0.2).mix(&base.0, 0.5)
-        } else if pet.hunger > 6.0 {
-            Color::srgb(1.0, 0.8, 0.0).mix(&base.0, 0.4)
-        } else {
-            base.0
-        };
-    }
 }
 
 #[cfg(test)]

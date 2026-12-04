@@ -2,12 +2,14 @@
 //!
 //! Both mechanics are proximity-driven and run every frame. A pet standing on a
 //! treadmill hops onto the belt and runs in place, and the treadmill builds up
-//! gold that it shoots out as coins (see [`crate::gold`]); a hungry pet next to
-//! a plate that
-//! still holds food nibbles it, lowering its hunger and the plate's food. Hungry
-//! pets also seek food on their own ([`seek_food`]), walking to the nearest
-//! stocked plate in their room. The current choice is recorded in [`PetActivity`]
-//! so the animation can show it (running plays the walk cycle in place).
+//! gold that it shoots out as coins (see [`crate::gold`]); a pet that isn't full
+//! next to a plate that still holds food nibbles it, restoring its energy. Pets
+//! low on energy seek food on their own ([`seek_food`]), walking to the nearest
+//! stocked plate in their room, and rested pets go back to a free treadmill
+//! ([`seek_treadmill`]). Running and time use up energy, and a worn-out pet
+//! can't run (see [`VirtualPet`] for the stats). The current choice is recorded
+//! in [`PetActivity`] so the animation can show it (running plays the walk
+//! cycle in place).
 //!
 //! These systems compare room-local positions and only ever pair a pet with a
 //! plate/treadmill that shares its [`RoomId`], so rooms stay isolated. A plate
@@ -23,7 +25,7 @@ use crate::virtualpet::VirtualPet;
 /// How close (room-local px) a pet must be to a plate to eat or a treadmill to run.
 const EAT_RANGE: f32 = 28.0;
 const RUN_RANGE: f32 = 28.0;
-/// Hunger/food units transferred per second while eating.
+/// Food units eaten per second.
 const EAT_RATE: f32 = 2.0;
 /// Gold a treadmill builds up per second while a pet runs on it.
 pub const GOLD_PER_SEC: f32 = 5.0;
@@ -31,8 +33,10 @@ pub const GOLD_PER_SEC: f32 = 5.0;
 const HOP_ON_SPEED: f32 = 60.0;
 /// Seconds per belt frame while a treadmill is running.
 const BELT_FRAME_SECS: f32 = 0.08;
-/// A pet hungrier than this will walk to food on its own.
-const SEEK_HUNGER: f32 = 6.0;
+/// A pet with less energy than this walks to food on its own, and one with
+/// at least `RESTED` goes back to running.
+pub const SEEK_ENERGY: f32 = 35.0;
+const RESTED: f32 = 90.0;
 /// Food a freshly served plate holds.
 pub const PLATE_FOOD: f32 = 8.0;
 
@@ -91,9 +95,10 @@ impl Plugin for EconomyPlugin {
 }
 
 /// Decides each pet's activity by proximity: running on a treadmill (which
-/// accrues gold on the treadmill) takes precedence; otherwise a hungry pet next
-/// to a stocked plate eats. A runner with nowhere else to go steps onto the
-/// middle of the belt.
+/// accrues gold on the treadmill) takes precedence, if the pet is fit to run;
+/// otherwise a pet that isn't full eats from a stocked plate next to it. A
+/// runner with nowhere else to go steps onto the middle of the belt. Then the
+/// pet's stats tick.
 pub fn pet_behavior(
     time: Res<Time>,
     mut pets: Query<(
@@ -117,15 +122,27 @@ pub fn pet_behavior(
         treadmill.in_use = false;
     }
     for (mut pet_tf, pet_room, mut pet, mut activity, nav) in &mut pets {
-        *activity = PetActivity::Idle;
-        let pos = pet_tf.translation.truncate();
+        *activity = decide(dt, &mut pet_tf, pet_room, &mut pet, nav, &mut plates, &mut treadmills);
+        pet.tick(dt, *activity == PetActivity::Running);
+    }
+}
 
-        // On a treadmill? Run in place for gold (and don't also eat).
+fn decide(
+    dt: f32,
+    pet_tf: &mut Transform,
+    pet_room: &RoomId,
+    pet: &mut VirtualPet,
+    nav: Option<&NavigationDestination>,
+    plates: &mut Query<(&Transform, &RoomId, &mut Plate), (Without<CarriedByCursor>, Without<VirtualPet>)>,
+    treadmills: &mut Query<(&Transform, &RoomId, &mut Treadmill), (Without<CarriedByCursor>, Without<VirtualPet>)>,
+) -> PetActivity {
+    let pos = pet_tf.translation.truncate();
+
+    // On a treadmill? Run in place for gold (and don't also eat).
+    if pet.can_run() {
         let nearest = treadmills
             .iter_mut()
-            .filter(|(tf, room, _)| {
-                *room == pet_room && pos.distance(tf.translation.truncate()) <= RUN_RANGE
-            })
+            .filter(|(tf, room, _)| *room == pet_room && pos.distance(tf.translation.truncate()) <= RUN_RANGE)
             .min_by(|(a, _, _), (b, _, _)| {
                 let da = pos.distance_squared(a.translation.truncate());
                 let db = pos.distance_squared(b.translation.truncate());
@@ -134,7 +151,6 @@ pub fn pet_behavior(
         if let Some((tf, _, mut treadmill)) = nearest {
             treadmill.pending += GOLD_PER_SEC * dt;
             treadmill.in_use = true;
-            *activity = PetActivity::Running;
             // Hop onto the belt, unless walking somewhere (e.g. off it).
             if nav.is_none_or(|n| n.0.is_none()) {
                 let spot = tf.translation.truncate();
@@ -142,29 +158,27 @@ pub fn pet_behavior(
                 pet_tf.translation.x = step.x;
                 pet_tf.translation.y = step.y;
             }
-            continue;
-        }
-
-        // Already full pets leave the food alone.
-        if pet.hunger <= 0.0 {
-            continue;
-        }
-        for (tf, room, mut plate) in &mut plates {
-            if room != pet_room || plate.food <= 0.0 {
-                continue;
-            }
-            if pos.distance(tf.translation.truncate()) > EAT_RANGE {
-                continue;
-            }
-            // A bite is limited by the elapsed time, what's left, and how hungry
-            // the pet still is — so it stops exactly at full.
-            let bite = (EAT_RATE * dt).min(plate.food).min(pet.hunger);
-            plate.food -= bite;
-            pet.hunger = (pet.hunger - bite).max(0.0);
-            *activity = PetActivity::Eating;
-            break;
+            return PetActivity::Running;
         }
     }
+
+    // Full pets leave the food alone.
+    let appetite = pet.appetite();
+    if appetite <= 0.0 {
+        return PetActivity::Idle;
+    }
+    for (tf, room, mut plate) in plates.iter_mut() {
+        if room != pet_room || plate.food <= 0.0 || pos.distance(tf.translation.truncate()) > EAT_RANGE {
+            continue;
+        }
+        // A bite is limited by the elapsed time, what's left, and how much
+        // the pet can still eat — so it stops exactly at full.
+        let bite = (EAT_RATE * dt).min(plate.food).min(appetite);
+        plate.food -= bite;
+        pet.eat(bite);
+        return PetActivity::Eating;
+    }
+    PetActivity::Idle
 }
 
 /// Runs the belt of every treadmill in use.
@@ -180,7 +194,7 @@ fn animate_belts(time: Res<Time>, mut belts: Query<(&Treadmill, &mut BeltFrames,
     }
 }
 
-/// Autonomy: a sufficiently hungry pet with nowhere else to be walks to the
+/// Autonomy: a pet low on energy with nowhere else to be walks to the
 /// nearest stocked plate in its room. Leaves pets that already have a
 /// destination (a player command, or a goal set last frame) alone.
 pub fn seek_food(
@@ -188,7 +202,7 @@ pub fn seek_food(
     plates: Query<(&Transform, &RoomId, &Plate), Without<CarriedByCursor>>,
 ) {
     for (tf, room, pet, mut nav) in &mut pets {
-        if nav.0.is_some() || pet.hunger <= SEEK_HUNGER {
+        if nav.0.is_some() || pet.energy >= SEEK_ENERGY {
             continue;
         }
         let pos = tf.translation.truncate();
@@ -208,6 +222,40 @@ pub fn seek_food(
             if d2 > EAT_RANGE * EAT_RANGE {
                 nav.0 = Some(target);
             }
+        }
+    }
+}
+
+/// Autonomy: a rested pet that's idle goes back to work on the nearest
+/// treadmill in its room that nobody else is on.
+pub fn seek_treadmill(
+    mut pets: Query<(Entity, &Transform, &RoomId, &VirtualPet, &PetActivity, &mut NavigationDestination)>,
+    treadmills: Query<(&Transform, &RoomId), (With<Treadmill>, Without<CarriedByCursor>, Without<VirtualPet>)>,
+) {
+    let spots: Vec<(Entity, Vec2, RoomId, Option<Vec2>)> = pets
+        .iter()
+        .map(|(e, tf, room, _, _, nav)| (e, tf.translation.truncate(), *room, nav.0))
+        .collect();
+    for (entity, tf, room, pet, activity, mut nav) in &mut pets {
+        if nav.0.is_some() || *activity != PetActivity::Idle || pet.energy < RESTED || !pet.can_run() {
+            continue;
+        }
+        let pos = tf.translation.truncate();
+        let free = |spot: Vec2| {
+            spots.iter().all(|(other, at, r, goal)| {
+                *other == entity
+                    || *r != *room
+                    || (at.distance(spot) > RUN_RANGE && goal.is_none_or(|g| g.distance(spot) > RUN_RANGE))
+            })
+        };
+        let best = treadmills
+            .iter()
+            .filter(|(_, r)| *r == room)
+            .map(|(t, _)| t.translation.truncate())
+            .filter(|&spot| free(spot))
+            .min_by(|a, b| pos.distance_squared(*a).total_cmp(&pos.distance_squared(*b)));
+        if let Some(spot) = best {
+            nav.0 = Some(spot);
         }
     }
 }
@@ -245,9 +293,10 @@ mod tests {
         app
     }
 
+    /// A pet whose energy is `100 - 10 * hunger` (so 0 is full, 9 is starving).
     fn pet(hunger: f32) -> VirtualPet {
-        let mut p = VirtualPet::new("Test".to_string());
-        p.hunger = hunger;
+        let mut p = VirtualPet::new("Test", crate::virtualpet::PetLook::Girl);
+        p.energy = 100.0 - 10.0 * hunger;
         p
     }
 
@@ -265,7 +314,7 @@ mod tests {
         app.add_systems(Update, pet_behavior);
         app.update();
 
-        assert!(app.world().get::<VirtualPet>(pet_e).unwrap().hunger < 5.0, "hunger did not drop");
+        assert!(app.world().get::<VirtualPet>(pet_e).unwrap().energy > 50.0, "energy did not rise");
         assert!(app.world().get::<Plate>(plate_e).unwrap().food < 4.0, "plate did not deplete");
         assert_eq!(*app.world().get::<PetActivity>(pet_e).unwrap(), PetActivity::Eating);
     }
@@ -463,8 +512,41 @@ mod tests {
         }
 
         assert!(ever_ate, "pet never reached the plate to eat");
-        assert!(app.world().get::<VirtualPet>(pet_e).unwrap().hunger < 9.0, "pet stayed hungry");
+        assert!(app.world().get::<VirtualPet>(pet_e).unwrap().energy > 10.0, "pet stayed hungry");
         assert!(app.world().get::<Plate>(plate_e).unwrap().food < 8.0, "plate not eaten");
+    }
+
+    #[test]
+    fn exhausted_pet_doesnt_run() {
+        let mut app = test_app();
+        let mut tired = pet(0.0);
+        tired.energy = 1.0;
+        let pet_e = app
+            .world_mut()
+            .spawn((Transform::from_xyz(0.0, 0.0, 0.0), RoomId(0), tired, PetActivity::default()))
+            .id();
+        let mill = app
+            .world_mut()
+            .spawn((Transform::from_xyz(5.0, 0.0, 0.0), RoomId(0), Treadmill::default()))
+            .id();
+        app.add_systems(Update, pet_behavior);
+        app.update();
+        assert_eq!(*app.world().get::<PetActivity>(pet_e).unwrap(), PetActivity::Idle);
+        assert_eq!(app.world().get::<Treadmill>(mill).unwrap().pending, 0.0);
+    }
+
+    #[test]
+    fn rested_pet_goes_to_a_free_treadmill() {
+        let mut app = App::new();
+        let rested = || (RoomId(0), pet(0.0), PetActivity::Idle, NavigationDestination(None));
+        let a = app.world_mut().spawn((Transform::from_xyz(0.0, 0.0, 0.0), rested())).id();
+        // Someone is already on the near treadmill; the far one is free.
+        app.world_mut().spawn((Transform::from_xyz(50.0, 0.0, 0.0), rested()));
+        app.world_mut().spawn((Transform::from_xyz(50.0, 0.0, 0.0), RoomId(0), Treadmill::default()));
+        app.world_mut().spawn((Transform::from_xyz(-120.0, 0.0, 0.0), RoomId(0), Treadmill::default()));
+        app.add_systems(Update, seek_treadmill);
+        app.update();
+        assert_eq!(app.world().get::<NavigationDestination>(a).unwrap().0, Some(Vec2::new(-120.0, 0.0)));
     }
 
     #[test]

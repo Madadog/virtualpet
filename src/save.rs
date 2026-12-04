@@ -21,10 +21,10 @@ use crate::behavior::{PLATE_FOOD, Plate};
 use crate::gold::{Coin, CoinArt, CoinState, Gold, spawn_coin};
 use crate::room::{Room, RoomId, Rooms, WorldDefs, spawn_rooms};
 use crate::unlock::UnlockedRooms;
-use crate::virtualpet::VirtualPet;
+use crate::virtualpet::{PetLook, STAT_MAX, VirtualPet};
 use crate::{
-    BaseTint, CarriableKind, CarriedByCursor, FISH_TANK_POS, GYM_TREADMILL_POS, ROOM_GYM, ROOM_HOME,
-    spawn_character, spawn_item,
+    BaseTint, CarriableKind, CarriedByCursor, DOG_POS, FISH_TANK_POS, GYM_TREADMILL_POS, PET_NAMES, ROOM_GYM,
+    ROOM_HOME, ROOM_TRASH, spawn_character, spawn_item, starting_pet,
 };
 
 const SAVE_PATH: &str = "saves/world.ron";
@@ -34,7 +34,12 @@ const SAVE_PATH: &str = "saves/world.ron";
 /// - 0: original format (no `version` field).
 /// - 1: the home fish tank is an item, no longer painted into the background.
 /// - 2: rooms are locked until bought; the treadmill moved to the new gym.
-const SAVE_VERSION: u32 = 2;
+/// - 3: pets have energy instead of hunger and sleep, stats run to 100 instead
+///   of 10, pets have looks, and there's a dog and a Trash room.
+const SAVE_VERSION: u32 = 3;
+
+/// Version-2 stats ran from 0 to 10.
+const OLD_STAT_SCALE: f32 = 10.0;
 
 /// The rooms open in saves from before locking (the start room and the
 /// outside), plus what's needed to reach them now: the gym, and the hallway
@@ -185,6 +190,29 @@ fn migrate(data: &mut SaveData) {
             data.current = ROOM_HOME.0;
         }
     }
+    if data.version < 3 {
+        // Pets take the looks in order, in the plain art (old saves tinted
+        // them), with stats on the new scale.
+        for (i, p) in data.pets.iter_mut().enumerate() {
+            p.pet.look = PetLook::nth(i);
+            p.pet.health = (p.pet.health * OLD_STAT_SCALE).min(STAT_MAX);
+            p.pet.happiness = (p.pet.happiness * OLD_STAT_SCALE).min(STAT_MAX);
+            p.color = [1.0; 4];
+        }
+        // Biscuit the dog arrived with this version.
+        if !data.pets.iter().any(|p| p.pet.look == PetLook::Retriever) {
+            let n = PET_NAMES.len() - 1;
+            data.pets.push(PetSave {
+                room: ROOM_HOME.0,
+                pos: DOG_POS.to_array(),
+                color: [1.0; 4],
+                pet: starting_pet(n),
+            });
+        }
+        if !data.unlocked.contains(&ROOM_TRASH.0) {
+            data.unlocked.push(ROOM_TRASH.0);
+        }
+    }
     data.version = SAVE_VERSION;
 }
 
@@ -220,7 +248,7 @@ fn on_save_request(
     data.unlocked = unlocked.0.iter().map(|id| id.0).collect();
     data.unlocked.sort_unstable();
     for (id, transform, base, pet) in &pets {
-        // Store the authored colour, not the momentary hunger tint.
+        // Store the authored colour, not any momentary tint.
         let c = base.0.to_srgba();
         data.pets.push(PetSave {
             room: id.0,
@@ -378,7 +406,7 @@ mod tests {
                 room: 0,
                 pos: [1.0, 2.0],
                 color: [0.1, 0.2, 0.3, 1.0],
-                pet: VirtualPet::new("Pochi".to_string()),
+                pet: VirtualPet::new("Pochi", PetLook::Bob),
             }],
             coins: vec![CoinSave { room: 0, pos: [-20.0, -60.0], value: 5.0 }],
             items: vec![
@@ -427,7 +455,7 @@ mod tests {
             room: ROOM_HOME.0,
             pos,
             color: [1.0; 4],
-            pet: VirtualPet::new("Pet".to_string()),
+            pet: VirtualPet::new("Pet", PetLook::Girl),
         };
         // A version-1 save (with room positions, which are ignored now).
         let mut old = SaveData {
@@ -456,5 +484,28 @@ mod tests {
         // Room positions aren't written any more.
         let text = ron::ser::to_string(&old).unwrap();
         assert!(!text.contains("rooms"), "{text}");
+    }
+
+    #[test]
+    fn migration_gives_pets_looks_new_stats_and_a_dog() {
+        let old = "(version:2,current:0,unlocked:[0,1,2,3],pets:[\
+            (room:0,pos:(1.0,2.0),color:(0.5,0.4,0.3,1.0),pet:(name:\"Pochi\",age:1.0,max_age:3600.0,health:9.0,happiness:4.0,hunger:3.0,sleep:7.0)),\
+            (room:2,pos:(3.0,4.0),color:(1.0,1.0,1.0,1.0),pet:(name:\"Tama\",age:1.0,max_age:3600.0,health:12.0,happiness:6.0,hunger:3.0,sleep:7.0))],items:[])";
+        let mut data: SaveData = ron::from_str(old).unwrap();
+        migrate(&mut data);
+        assert_eq!(data.version, SAVE_VERSION);
+        let looks: Vec<_> = data.pets.iter().map(|p| p.pet.look).collect();
+        assert_eq!(looks, [PetLook::Girl, PetLook::Bob, PetLook::Retriever]);
+        assert_eq!(data.pets[0].pet.health, 90.0);
+        assert_eq!(data.pets[0].pet.happiness, 40.0);
+        assert_eq!(data.pets[1].pet.health, STAT_MAX);
+        assert_eq!(data.pets[0].pet.energy, STAT_MAX);
+        assert_eq!(data.pets[0].color, [1.0; 4]);
+        assert_eq!(data.pets[2].room, ROOM_HOME.0);
+        assert!(data.unlocked.contains(&ROOM_TRASH.0));
+
+        // A save that already has a dog doesn't get another.
+        migrate(&mut data);
+        assert_eq!(data.pets.len(), 3);
     }
 }

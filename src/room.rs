@@ -30,6 +30,8 @@ const OVERVIEW_PAD: f32 = 16.0;
 /// Holding the cursor this close to the window's edge (px) pans the view
 /// across a room that's bigger than it, at `EDGE_PAN_SPEED` screen px/s.
 const EDGE_PAN: f32 = 16.0;
+/// How far past the unlocked rooms the camera may look.
+const REGION_PAD: f32 = 32.0;
 const EDGE_PAN_SPEED: f32 = 500.0;
 
 pub struct RoomPlugin;
@@ -156,11 +158,15 @@ pub struct CameraController {
     pub offset: Vec2,
     pub scale: f32,
     pub overview: bool,
+    /// Set when a room was just focused: the next update fits `offset` into
+    /// that room, so the view frames it. After that the view may roam all the
+    /// open rooms.
+    pub settle: bool,
 }
 
 impl CameraController {
     pub fn new(scale: f32) -> Self {
-        Self { offset: Vec2::ZERO, scale, overview: false }
+        Self { offset: Vec2::ZERO, scale, overview: false, settle: true }
     }
 }
 
@@ -263,14 +269,6 @@ pub fn spawn_rooms(
                     DimOverlay,
                     def.id,
                 ));
-                // A big padlock over the room while it's locked.
-                parent.spawn((
-                    Sprite::from_image(assets.load("obj/padlock.png")),
-                    Transform::from_xyz(0.0, 0.0, DIM_Z + 1.0).with_scale(Vec3::splat(3.0)),
-                    Pickable::IGNORE,
-                    Visibility::Hidden,
-                    Padlock { room: def.id },
-                ));
             })
             .id();
         if let Some(decorate) = def.decorate {
@@ -304,13 +302,13 @@ fn spawn_door(
     door: Door,
 ) {
     let (image, flip_x) = door.wall.door_art();
-    // The small padlock hangs on the door's handle side, or lies in the
-    // middle of a doormat.
+    // The padlock's body sits over the doorknob (its shackle pokes up above
+    // it), or in the middle of a doormat.
     let lock_at = match door.wall {
-        Wall::Back => Vec2::new(8.5, -1.5),
-        Wall::Left => Vec2::new(5.5, -7.5),
-        Wall::Right => Vec2::new(-5.5, -7.5),
-        Wall::Front => Vec2::new(0.5, 1.5),
+        Wall::Back => Vec2::new(-10.0, 2.0),
+        Wall::Left => Vec2::new(-5.0, -2.0),
+        Wall::Right => Vec2::new(5.0, -2.0),
+        Wall::Front => Vec2::new(0.0, 1.0),
     };
     commands.spawn((
         Sprite {
@@ -441,27 +439,31 @@ fn camera_control(
     key: Res<ButtonInput<KeyCode>>,
     rooms: Res<Rooms>,
     room_q: Query<&Room>,
+    unlocked: Option<Res<crate::unlock::UnlockedRooms>>,
     windows: Query<&Window>,
     mut cam: Query<(&mut Transform, &mut CameraController, Option<&Camera>)>,
 ) {
     let Some(room) = rooms.by_id.get(&rooms.current).and_then(|e| room_q.get(*e).ok()) else {
         return;
     };
+    // The region the camera keeps to: around the unlocked rooms (every room
+    // if nothing's tracking locks), and always the current one.
+    let (mut min, mut max) = (room.center - room.half_size, room.center + room.half_size);
+    for r in room_q.iter().filter(|r| unlocked.as_ref().is_none_or(|u| u.contains(r.id))) {
+        min = min.min(r.center - r.half_size);
+        max = max.max(r.center + r.half_size);
+    }
     for (mut transform, mut controller, camera) in &mut cam {
         if key.just_pressed(KeyCode::Tab) {
             controller.overview = !controller.overview;
             if !controller.overview {
                 controller.offset = room.center;
+                controller.settle = true;
             }
         }
         let t = (CAMERA_GLIDE * time.delta_secs()).min(1.0);
         if controller.overview {
-            // Frame every room.
-            let (mut min, mut max) = (Vec2::MAX, Vec2::MIN);
-            for r in &room_q {
-                min = min.min(r.center - r.half_size);
-                max = max.max(r.center + r.half_size);
-            }
+            // Frame the unlocked rooms.
             let view = camera.and_then(|c| c.logical_viewport_size()).unwrap_or(Vec2::new(640.0, 480.0));
             let fit = ((max - min + OVERVIEW_PAD * 2.0) / view).max_element();
             controller.offset = (min + max) / 2.0;
@@ -504,13 +506,18 @@ fn camera_control(
             let step = dir * EDGE_PAN_SPEED * controller.scale * time.delta_secs();
             controller.offset += step;
         }
-        // Keep the view on the current room: along an axis where the room is
-        // smaller than the view it is centred, otherwise the view can roam
-        // the room but not past its edges.
+        // Keep the view on the region around the unlocked rooms: along an axis
+        // where the region is smaller than the view it is centred, otherwise
+        // the view can roam it but not past its edges.
         let view = camera.and_then(|c| c.logical_viewport_size()).unwrap_or(Vec2::new(640.0, 480.0));
         let half_view = view * controller.scale / 2.0;
-        let slack = (room.half_size - half_view).max(Vec2::ZERO);
-        controller.offset = controller.offset.clamp(room.center - slack, room.center + slack);
+        if std::mem::take(&mut controller.settle) {
+            let slack = (room.half_size - half_view).max(Vec2::ZERO);
+            controller.offset = controller.offset.clamp(room.center - slack, room.center + slack);
+        }
+        let (center, half) = ((min + max) / 2.0, (max - min) / 2.0 + REGION_PAD);
+        let slack = (half - half_view).max(Vec2::ZERO);
+        controller.offset = controller.offset.clamp(center - slack, center + slack);
         // Glide the actual camera toward the (clamped) target, and back to the
         // room zoom after the overview; it snaps onto the zoom once close, so
         // the pixel art ends up crisp.
@@ -526,7 +533,7 @@ fn camera_control(
 }
 
 /// Makes `target` the focused room and aims the camera at `at` (world space;
-/// the camera clamps it into the room). Leaves the overview.
+/// the camera fits it into the room). Leaves the overview.
 pub fn focus_room(
     rooms: &mut Rooms,
     cam: &mut Query<&mut CameraController>,
@@ -537,6 +544,7 @@ pub fn focus_room(
     for mut controller in cam {
         controller.offset = at;
         controller.overview = false;
+        controller.settle = true;
     }
 }
 
@@ -556,6 +564,42 @@ mod tests {
                 Transform::from_translation(center.extend(0.0)),
             ))
             .id()
+    }
+
+    #[test]
+    fn camera_roams_open_rooms_but_not_locked_ones() {
+        let mut app = App::new();
+        app.init_resource::<Time>();
+        app.init_resource::<ButtonInput<KeyCode>>();
+        let half = Vec2::new(100.0, 80.0);
+        let mut rooms = Rooms::default();
+        for (id, x) in [(0, 0.0), (1, 1000.0), (2, -1000.0)] {
+            let e = spawn_test_room(&mut app, id, Vec2::new(x, 0.0), half);
+            rooms.by_id.insert(RoomId(id), e);
+        }
+        rooms.current = RoomId(0);
+        app.insert_resource(rooms);
+        app.insert_resource(crate::unlock::UnlockedRooms([RoomId(0), RoomId(1)].into_iter().collect()));
+        let cam = app
+            .world_mut()
+            .spawn((
+                Transform::default(),
+                CameraController { offset: Vec2::new(-5000.0, 0.0), settle: false, ..CameraController::new(1.0) },
+            ))
+            .id();
+        app.add_systems(Update, camera_control);
+        app.update();
+        // The view (640 wide without a window) goes no further left than the
+        // open start room plus padding, not out to the locked one.
+        let half_view = 320.0;
+        let left = app.world().get::<CameraController>(cam).unwrap().offset.x - half_view;
+        assert_eq!(left, -100.0 - REGION_PAD);
+
+        // Far to the right: as far as the open room there.
+        app.world_mut().get_mut::<CameraController>(cam).unwrap().offset.x = 5000.0;
+        app.update();
+        let right = app.world().get::<CameraController>(cam).unwrap().offset.x + half_view;
+        assert_eq!(right, 1100.0 + REGION_PAD);
     }
 
     #[test]

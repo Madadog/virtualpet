@@ -4,9 +4,9 @@
 //! Every room has a name, a short description and a price ([`RoomDef`]). A
 //! door into a locked room carries a padlock; clicking it buys the room if
 //! there's enough [`Gold`] (with a flash of light and a chime) and goes in,
-//! and otherwise buzzes and the tooltip shakes. A locked room is hidden under
-//! a thick haze with a big padlock, and clicking it doesn't focus it. Hovering
-//! a door, or a room that isn't the current one, shows the tooltip.
+//! and otherwise buzzes and the tooltip shakes. Locked rooms aren't shown at
+//! all, and the camera keeps to the rooms that are open. Hovering a door, or
+//! a room that isn't the current one, shows the tooltip.
 
 use std::collections::HashSet;
 
@@ -18,9 +18,6 @@ use crate::room::{
     CameraController, DimOverlay, Door, Padlock, Room, RoomDef, RoomId, Rooms, WorldDefs, focus_room,
 };
 
-/// Haze over a room that isn't focused, and the thicker one over a locked room.
-const DIM: Color = Color::srgba(0.9, 0.9, 0.9, 0.5);
-const DIM_LOCKED: Color = Color::srgba(0.8, 0.8, 0.84, 0.9);
 /// Tooltip colours.
 const TIP_BG: Color = Color::srgba(0.16, 0.12, 0.08, 0.92);
 const TIP_BORDER: Color = Color::srgb(0.55, 0.42, 0.2);
@@ -158,22 +155,20 @@ fn play(commands: &mut Commands, assets: &AssetServer, sound: &'static str) {
     commands.spawn((AudioPlayer::new(assets.load(sound)), PlaybackSettings::DESPAWN));
 }
 
-/// Shows padlocks on locked rooms and the doors into them, and thickens the
-/// haze over locked rooms.
+/// Shows padlocks on the doors into locked rooms, and hides locked rooms
+/// (with everything in them).
 fn sync_locks(
     unlocked: Res<UnlockedRooms>,
-    mut padlocks: Query<(&Padlock, &mut Visibility)>,
-    mut overlays: Query<(&RoomId, &mut Sprite), With<DimOverlay>>,
+    mut padlocks: Query<(&Padlock, &mut Visibility), Without<Room>>,
+    mut rooms: Query<(&RoomId, &mut Visibility), With<Room>>,
 ) {
     for (padlock, mut vis) in &mut padlocks {
         let want = if unlocked.contains(padlock.room) { Visibility::Hidden } else { Visibility::Inherited };
         vis.set_if_neq(want);
     }
-    for (id, mut sprite) in &mut overlays {
-        let want = if unlocked.contains(*id) { DIM } else { DIM_LOCKED };
-        if sprite.color != want {
-            sprite.color = want;
-        }
+    for (id, mut vis) in &mut rooms {
+        let want = if unlocked.contains(*id) { Visibility::Inherited } else { Visibility::Hidden };
+        vis.set_if_neq(want);
     }
 }
 

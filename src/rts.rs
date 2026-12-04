@@ -27,7 +27,28 @@ pub struct RtsSelected;
 
 /// Marker on the selection-ring sprite parented to a selected entity.
 #[derive(Component)]
-struct SelectionIndicator;
+pub struct SelectionIndicator;
+
+/// Clears the selection (e.g. when the selected pet is thrown away).
+pub fn deselect(
+    commands: &mut Commands,
+    controller: &mut RtsController,
+    children: &Query<&Children>,
+    indicators: &Query<(), With<SelectionIndicator>>,
+) {
+    if let Some(prev) = controller.selected_entity.take() {
+        if let Ok(mut e) = commands.get_entity(prev) {
+            e.remove::<RtsSelected>();
+        }
+        if let Ok(kids) = children.get(prev) {
+            for child in kids.iter() {
+                if indicators.contains(child) {
+                    commands.entity(child).despawn();
+                }
+            }
+        }
+    }
+}
 pub fn add_indicators(
     mut commands: Commands,
     assets: Res<AssetServer>,
@@ -67,8 +88,10 @@ fn select_on_press(
     selectable: Query<(), With<Selectable>>,
     children: Query<&Children>,
     indicators: Query<(), With<SelectionIndicator>>,
+    tool: Option<Res<crate::tools::Tool>>,
 ) {
-    if press.button != PointerButton::Primary {
+    // Selecting is the hand's job; other tools act on what they click.
+    if press.button != PointerButton::Primary || tool.is_some_and(|t| *t != crate::tools::Tool::Hand) {
         return;
     }
     let target = press.entity;

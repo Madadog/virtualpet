@@ -22,8 +22,11 @@ use bevy::window::{CursorMoved, WindowEvent};
 
 use crate::CarriableKind;
 use crate::gold::Gold;
-use crate::room::{CameraController, Door, Room, RoomId, Rooms, focus_room};
+use crate::room::{CameraController, Door, Room, RoomId, Rooms, WorldDefs, focus_room};
 use crate::save::{LoadRequest, SaveRequest};
+use crate::tools::{Tool, ToolButton};
+use crate::unlock::UnlockedRooms;
+use crate::virtualpet::VirtualPet;
 
 const SHOT_DIR: &str = "/tmp/vp";
 
@@ -81,8 +84,22 @@ pub enum Action {
     /// Put the mouse cursor over the first item of this kind, offset (world
     /// units) from the item's position.
     CursorToItem(CarriableKind, Vec2),
+    /// Put the mouse cursor over the first item of this kind in a room,
+    /// offset (world units) from the item's position.
+    CursorToItemIn(RoomId, CarriableKind, Vec2),
     /// Put the mouse cursor at a room-local point.
     CursorTo(RoomId, Vec2),
+    /// Put the mouse cursor at a window position (logical px from top-left).
+    CursorToScreen(Vec2),
+    /// Put the mouse cursor over the named pet, offset (world units) from its
+    /// feet.
+    CursorToPet(&'static str, Vec2),
+    /// Put the mouse cursor on a tool's button in the tool menu.
+    CursorToTool(Tool),
+    /// Take a tool in hand without the menu.
+    SetTool(Tool),
+    /// Open every room.
+    UnlockAll,
     /// Press the left mouse button.
     MouseDown,
     /// Release the left mouse button.
@@ -132,7 +149,10 @@ fn run_scenario(
     mut exit: MessageWriter<AppExit>,
     mut windows: Query<(Entity, &mut Window)>,
     camera: Query<(&Camera, &GlobalTransform)>,
-    items: Query<(&CarriableKind, &GlobalTransform)>,
+    items: Query<(&CarriableKind, &RoomId, &GlobalTransform)>,
+    pets: Query<(&VirtualPet, &GlobalTransform)>,
+    buttons: Query<(&ToolButton, &UiGlobalTransform, &ComputedNode)>,
+    mut world: ScenarioWorld,
     mut input: MouseWriters,
 ) {
     let Some(&action) = runner.actions.get(runner.index) else {
@@ -159,8 +179,14 @@ fn run_scenario(
             true
         }
         Action::Overview(on) => {
+            // Leaving it goes back to the current room, as Tab does.
+            let center = rooms.by_id.get(&rooms.current).and_then(|e| room_q.get(*e).ok()).map(|r| r.center);
             for mut controller in &mut cam {
                 controller.overview = on;
+                if let (false, Some(center)) = (on, center) {
+                    controller.offset = center;
+                    controller.settle = true;
+                }
             }
             true
         }
@@ -191,13 +217,49 @@ fn run_scenario(
             runner.wait > 2
         }
         Action::CursorToItem(kind, offset) => {
-            match items.iter().find(|(k, _)| **k == kind) {
-                Some((_, tf)) => {
+            match items.iter().find(|(k, ..)| **k == kind) {
+                Some((.., tf)) => {
                     let world = tf.translation().truncate() + offset;
                     move_cursor(world, &mut windows, &camera, &mut input);
                 }
                 None => warn!("scenario: no {kind:?} found"),
             }
+            true
+        }
+        Action::CursorToItemIn(room, kind, offset) => {
+            match items.iter().find(|(k, id, _)| **k == kind && **id == room) {
+                Some((.., tf)) => {
+                    let world = tf.translation().truncate() + offset;
+                    move_cursor(world, &mut windows, &camera, &mut input);
+                }
+                None => warn!("scenario: no {kind:?} in {room:?}"),
+            }
+            true
+        }
+        Action::CursorToScreen(position) => {
+            set_cursor(position, &mut windows, &mut input);
+            true
+        }
+        Action::CursorToPet(name, offset) => {
+            match pets.iter().find(|(p, _)| p.name == name) {
+                Some((_, tf)) => move_cursor(tf.translation().truncate() + offset, &mut windows, &camera, &mut input),
+                None => warn!("scenario: no pet {name}"),
+            }
+            true
+        }
+        Action::CursorToTool(tool) => {
+            match buttons.iter().find(|(b, ..)| b.0 == tool) {
+                Some((_, tf, node)) => set_cursor(tf.translation * node.inverse_scale_factor(), &mut windows, &mut input),
+                None => warn!("scenario: no button for {tool:?}"),
+            }
+            true
+        }
+        Action::SetTool(tool) => {
+            *world.tool = tool;
+            true
+        }
+        Action::UnlockAll => {
+            world.unlocked.0.extend(world.defs.defs.iter().map(|d| d.id));
             true
         }
         Action::CursorTo(room, local) => {
@@ -239,6 +301,14 @@ fn run_scenario(
     }
 }
 
+/// Game state the scenario steps can change directly.
+#[derive(bevy::ecs::system::SystemParam)]
+struct ScenarioWorld<'w> {
+    tool: ResMut<'w, Tool>,
+    unlocked: ResMut<'w, UnlockedRooms>,
+    defs: Res<'w, WorldDefs>,
+}
+
 /// Where synthetic mouse input is written: the typed messages and the
 /// `WindowEvent` stream, mirroring what bevy_winit sends for a real mouse.
 #[derive(bevy::ecs::system::SystemParam)]
@@ -264,6 +334,11 @@ fn move_cursor(
         warn!("scenario: {world} is off screen");
         return;
     };
+    set_cursor(position, windows, input);
+}
+
+/// Moves the mouse cursor to a window position (logical px).
+fn set_cursor(position: Vec2, windows: &mut Query<(Entity, &mut Window)>, input: &mut MouseWriters) {
     let Ok((window_entity, mut window)) = windows.single_mut() else {
         return;
     };
