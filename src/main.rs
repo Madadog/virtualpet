@@ -20,14 +20,16 @@ use crate::gold::{GoldPlugin, READOUT_SIZE, gold_readout};
 use crate::outline::OutlinePlugin;
 use crate::save::SavePlugin;
 use crate::unlock::{UnlockPlugin, UnlockedRooms};
-use crate::inventory::{HOTBAR, InventoryPlugin, Tool};
+use crate::inventory::{HOTBAR, InventoryPlugin, Item, Tool};
 use crate::tools::ToolPlugin;
 use crate::virtualpet::{PetLook, VirtualPet};
 
 mod animation;
 mod automation;
 mod behavior;
+mod equip;
 mod fish;
+mod gear;
 mod gold;
 mod layout;
 mod outline;
@@ -93,7 +95,7 @@ fn main() {
         shop::ShopPlugin,
         petcard::PetCardPlugin,
     ))
-    .add_plugins(tower::TowerPlugin)
+    .add_plugins((tower::TowerPlugin, equip::EquipPlugin))
     .insert_resource(ClearColor(Color::srgb(0.9, 0.9, 0.9)))
     .insert_resource(Cursor {
         carrying: None,
@@ -129,6 +131,187 @@ fn scenario(name: &str) -> Vec<Action> {
         // The West Hall and its tower; Pochi goes in, fights her way up a
         // floor, falls and wakes up at home. Then a look at a higher floor.
         // Every kind of enemy, on floor 22.
+        "gear" => {
+            use gear::{Gear, GearKind as K, GearSlot};
+            let g = |kind, tier| Gear::new(kind, tier);
+            vec![
+                Action::WaitReady,
+                Action::Wait(40),
+                Action::UnlockAll,
+                Action::GiveGold(500.0),
+                // Buy the four rusty pieces: cap, dagger, slingshot, mail.
+                Action::Focus(ROOM_SHOP),
+                Action::Wait(40),
+                Action::CursorToShopSpot(3),
+                Action::Wait(4),
+                Action::Shot("01_shop_dagger"),
+                Action::Click,
+                Action::CursorToShopSpot(2),
+                Action::Wait(2),
+                Action::Click,
+                Action::CursorToShopSpot(4),
+                Action::Wait(2),
+                Action::Click,
+                Action::CursorToShopSpot(5),
+                Action::Wait(2),
+                Action::Click,
+                // Some finds from higher up the tower.
+                Action::GiveItem(Item::Gear(g(K::Sword, 5))),
+                Action::GiveItem(Item::Gear(g(K::Crown, 8))),
+                Action::GiveItem(Item::Gear(g(K::Spear, 3))),
+                Action::GiveItem(Item::Gear(g(K::Minigun, 7))),
+                Action::GiveItem(Item::Gear(g(K::Chestplate, 9))),
+                Action::GiveItem(Item::Gear(g(K::BrimHat, 4))),
+                Action::GiveItem(Item::Gear(g(K::Rocket, 10))),
+                Action::GiveItem(Item::Gear(g(K::Ribbon, 6))),
+                Action::Focus(ROOM_HOME),
+                Action::Wait(30),
+                Action::CursorToGrip,
+                Action::Wait(30),
+                Action::CursorToSlot(10),
+                Action::Wait(4),
+                Action::Shot("02_bag_tooltip"),
+                // Cap in hand, click Pochi: on it goes, and she's selected.
+                Action::CursorToScreen(Vec2::new(320.0, 200.0)),
+                Action::Wait(20),
+                Action::SelectSlot(4),
+                Action::CursorToPet("Pochi", Vec2::new(0.0, 20.0)),
+                Action::Wait(2),
+                Action::Click,
+                Action::Wait(4),
+                // Dagger dragged onto her.
+                Action::CursorToSlot(3),
+                Action::Wait(2),
+                Action::MouseDown,
+                Action::Wait(2),
+                Action::CursorToScreen(Vec2::new(300.0, 300.0)),
+                Action::Wait(2),
+                Action::CursorToPet("Pochi", Vec2::new(0.0, 20.0)),
+                Action::Wait(2),
+                Action::MouseUp,
+                Action::Wait(2),
+                // Slingshot dragged onto her ranged slot in the panel.
+                Action::CursorToSlot(5),
+                Action::Wait(2),
+                Action::MouseDown,
+                Action::Wait(2),
+                Action::CursorToScreen(Vec2::new(200.0, 300.0)),
+                Action::Wait(2),
+                Action::CursorToEquipSlot(GearSlot::Ranged),
+                Action::Wait(2),
+                Action::Shot("03_dragging_to_panel"),
+                Action::MouseUp,
+                Action::Wait(2),
+                // Mail in hand, click her.
+                Action::SelectSlot(6),
+                Action::CursorToPet("Pochi", Vec2::new(0.0, 20.0)),
+                Action::Wait(2),
+                Action::Click,
+                Action::Wait(4),
+                Action::SelectSlot(0),
+                Action::CursorToEquipSlot(GearSlot::Melee),
+                Action::Wait(4),
+                Action::Shot("04_panel"),
+                // Hats on everyone.
+                Action::Wear("Biscuit", g(K::Crown, 8)),
+                Action::Wear("Tama", g(K::Sunglasses, 2)),
+                Action::Wear("Mochi", g(K::Beanie, 5)),
+                Action::CursorToScreen(Vec2::new(320.0, 120.0)),
+                Action::Wait(10),
+                Action::Shot("05_home_hats"),
+                Action::Focus(ROOM_GYM),
+                Action::Wait(30),
+                Action::Shot("06_gym_sunglasses"),
+                Action::Focus(ROOM_OUTSIDE),
+                Action::Wait(30),
+                Action::Shot("07_outside_beanie"),
+                // Into the tower: weapons and armour come out.
+                Action::PetLevel("Pochi", 4),
+                Action::Focus(tower::ROOM_HALL2),
+                Action::Wait(30),
+                Action::CursorToDoor(tower::ROOM_HALL2, floor(1)),
+                Action::Wait(2),
+                Action::Click,
+                Action::Wait(30),
+                Action::Shot("08_tower_in"),
+                Action::Wait(20),
+                Action::Shot("09_tower_a"),
+                Action::Wait(13),
+                Action::Shot("10_tower_b"),
+                Action::Wait(17),
+                Action::Shot("11_tower_c"),
+                Action::Wait(60),
+                Action::Shot("12_tower_d"),
+                Action::Save,
+                Action::Wait(10),
+                Action::Load,
+                Action::Wait(60),
+                Action::Shot("13_reloaded"),
+                Action::Exit,
+            ]
+        }
+        "gear2" => {
+            use gear::{Gear, GearKind as K};
+            let g = |kind, tier| Gear::new(kind, tier);
+            let mut steps = vec![
+                Action::WaitReady,
+                Action::Wait(40),
+                Action::UnlockAll,
+                Action::Wear("Pochi", g(K::Hammer, 4)),
+                Action::Wear("Pochi", g(K::Rocket, 6)),
+                Action::Wear("Pochi", g(K::Chestplate, 7)),
+                Action::Wear("Pochi", g(K::Baubles, 3)),
+                Action::PetLevel("Pochi", 8),
+                Action::Focus(ROOM_HOME),
+                Action::Wait(30),
+                Action::CursorToPet("Pochi", Vec2::new(0.0, 12.0)),
+                Action::Wait(2),
+                Action::Click,
+                Action::Wait(4),
+                Action::Focus(tower::ROOM_HALL2),
+                Action::Wait(30),
+                Action::CursorToDoor(tower::ROOM_HALL2, floor(1)),
+                Action::Wait(2),
+                Action::Click,
+                Action::Wait(20),
+            ];
+            for name in ["gear2_a", "gear2_b", "gear2_c", "gear2_d", "gear2_e", "gear2_f", "gear2_g", "gear2_h"] {
+                steps.extend([Action::Wait(23), Action::Shot(name)]);
+            }
+            steps.push(Action::Exit);
+            steps
+        }
+        "gear3" => {
+            use gear::{Gear, GearKind as K};
+            let g = |kind, tier| Gear::new(kind, tier);
+            let mut steps = vec![
+                Action::WaitReady,
+                Action::Wait(40),
+                Action::UnlockAll,
+                Action::Wear("Biscuit", g(K::Spear, 2)),
+                Action::Wear("Biscuit", g(K::Bow, 5)),
+                Action::Wear("Biscuit", g(K::Mail, 8)),
+                Action::Wear("Biscuit", g(K::Glasses, 1)),
+                Action::PetLevel("Biscuit", 8),
+                Action::Focus(ROOM_HOME),
+                Action::Wait(30),
+                Action::CursorToPet("Biscuit", Vec2::new(0.0, 12.0)),
+                Action::Wait(2),
+                Action::Click,
+                Action::Wait(4),
+                Action::Focus(tower::ROOM_HALL2),
+                Action::Wait(30),
+                Action::CursorToDoor(tower::ROOM_HALL2, floor(1)),
+                Action::Wait(2),
+                Action::Click,
+                Action::Wait(20),
+            ];
+            for name in ["gear3_a", "gear3_b", "gear3_c", "gear3_d", "gear3_e", "gear3_f"] {
+                steps.extend([Action::Wait(23), Action::Shot(name)]);
+            }
+            steps.push(Action::Exit);
+            steps
+        }
         "tower22" => vec![
             Action::WaitReady,
             Action::Wait(40),

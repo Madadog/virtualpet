@@ -24,7 +24,9 @@ use crate::CarriableKind;
 use crate::gold::Gold;
 use crate::room::{CameraController, Door, Room, RoomId, Rooms, WorldDefs, focus_room};
 use crate::save::{LoadRequest, SaveRequest};
-use crate::inventory::{Grip, Inventory, Slot};
+use crate::equip::EquipSlot;
+use crate::gear::{Gear, GearSlot};
+use crate::inventory::{Grip, Inventory, Item, Slot};
 use crate::shop::ShopSpot;
 use crate::unlock::UnlockedRooms;
 use crate::virtualpet::VirtualPet;
@@ -112,6 +114,12 @@ pub enum Action {
     PetLevel(&'static str, u32),
     /// Set the named pet's health.
     PetHealth(&'static str, f32),
+    /// Put an item in the inventory.
+    GiveItem(Item),
+    /// Put gear straight on the named pet.
+    Wear(&'static str, Gear),
+    /// Put the mouse cursor on a slot of the gear panel.
+    CursorToEquipSlot(GearSlot),
     /// Press the left mouse button.
     MouseDown,
     /// Release the left mouse button.
@@ -295,6 +303,28 @@ fn run_scenario(
             }
             true
         }
+        Action::GiveItem(item) => {
+            if !world.inventory.add(item, 1) {
+                warn!("scenario: no room for {item:?}");
+            }
+            true
+        }
+        Action::Wear(name, gear) => {
+            match pets.iter_mut().find(|(p, _)| p.name == name) {
+                Some((mut p, _)) => {
+                    p.gear.equip(gear);
+                }
+                None => warn!("scenario: no pet {name}"),
+            }
+            true
+        }
+        Action::CursorToEquipSlot(slot) => {
+            match world.equip_slots.iter().find(|(s, ..)| s.0 == slot) {
+                Some((_, tf, node)) => set_cursor(tf.translation * node.inverse_scale_factor(), &mut windows, &mut input),
+                None => warn!("scenario: no gear slot {slot:?}"),
+            }
+            true
+        }
         Action::SelectSlot(i) => {
             world.inventory.selected = i;
             true
@@ -352,7 +382,8 @@ fn run_scenario(
 
 /// Game state the scenario steps can change directly.
 #[derive(bevy::ecs::system::SystemParam)]
-struct ScenarioWorld<'w> {
+struct ScenarioWorld<'w, 's> {
+    equip_slots: Query<'w, 's, (&'static EquipSlot, &'static UiGlobalTransform, &'static ComputedNode)>,
     inventory: ResMut<'w, Inventory>,
     gold: ResMut<'w, Gold>,
     unlocked: ResMut<'w, UnlockedRooms>,

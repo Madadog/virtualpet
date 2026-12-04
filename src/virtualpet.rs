@@ -17,6 +17,8 @@
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::gear::Equipment;
+
 pub const STAT_MAX: f32 = 100.0;
 
 /// Max health and energy gained per level past the first.
@@ -98,6 +100,9 @@ pub struct VirtualPet {
     /// XP toward the next level.
     #[serde(default)]
     pub xp: u32,
+    /// What it's wearing.
+    #[serde(default)]
+    pub gear: Equipment,
 }
 
 fn full() -> f32 {
@@ -124,6 +129,7 @@ impl VirtualPet {
             look,
             level: 1,
             xp: 0,
+            gear: Equipment::default(),
         }
     }
 

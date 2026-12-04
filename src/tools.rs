@@ -4,6 +4,8 @@
 //!   through doors.
 //! - **Food** and **Treadmill**: click the floor of the current room to put
 //!   one down there; each uses one from the stack.
+//! - **Gear**: click a pet to put it on; what it replaces takes its place in
+//!   hand (see [`crate::equip`]).
 //! - **Trash**: click a pet or an item to throw it away. Everything thrown
 //!   away lands in the Trash room ([`crate::ROOM_TRASH`]); throwing away
 //!   something that's already there gets rid of it for good.
@@ -62,7 +64,7 @@ fn place_held(
     let (kind, footprint): (_, &[Vec2]) = match tool.0 {
         Item::Food => (CarriableKind::Plate, &[Vec2::ZERO]),
         Item::Treadmill => (CarriableKind::Treadmill, &TREADMILL_FOOTPRINT),
-        Item::Hand | Item::Trash => return,
+        Item::Hand | Item::Trash | Item::Gear(_) => return,
     };
     if !mouse.just_pressed(MouseButton::Left) || pointer_busy(&hover, &busy) {
         return;

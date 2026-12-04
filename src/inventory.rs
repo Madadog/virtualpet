@@ -7,11 +7,14 @@
 //! counted items (food, treadmills). Click a slot, or press 1-8 for the
 //! hotbar, to take what's in it in hand ([`Tool`]); an empty slot is an empty
 //! hand, which works like the hand. Dragging a slot onto another swaps them,
-//! or merges two stacks of the same item.
+//! or merges two stacks of the same item; dragging it anywhere else reports a
+//! [`SlotDropped`] (gear dropped on a pet is put on, see [`crate::gear`]).
 
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
+
+use crate::gear::Gear;
 
 /// Slots in the hotbar, and rows of the same in the bag behind it.
 pub const HOTBAR: usize = 8;
@@ -28,6 +31,8 @@ const KEY_TEXT: Color = Color::srgba(1.0, 0.92, 0.75, 0.7);
 const COUNT_TEXT: Color = Color::srgb(1.0, 1.0, 1.0);
 /// Side of a slot, in screen px; icons are drawn at 2x.
 const SLOT: f32 = 44.0;
+/// The most an icon can take up in a slot; bigger art is drawn at 1x.
+const ICON_ROOM: f32 = SLOT - 4.0;
 const GAP: f32 = 4.0;
 const PAD: f32 = 6.0;
 /// The grip bar between the hotbar and the bag.
@@ -57,6 +62,7 @@ impl Plugin for InventoryPlugin {
             .init_resource::<Tool>()
             .init_resource::<SlotDrag>()
             .init_resource::<Lift>()
+            .add_message::<SlotDropped>()
             .add_systems(Startup, setup_inventory)
             .add_systems(
                 Update,
@@ -71,6 +77,42 @@ impl Plugin for InventoryPlugin {
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct InventorySet;
 
+/// A slot dragged and let go somewhere other than another slot.
+#[derive(Message, Clone, Copy, Debug)]
+pub struct SlotDropped {
+    pub slot: usize,
+}
+
+/// An item's picture: an image, or one cell of a sheet, and its size in px.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Icon {
+    pub path: &'static str,
+    pub size: Vec2,
+    pub rect: Option<Rect>,
+}
+
+impl Icon {
+    pub fn new(path: &'static str, size: Vec2) -> Self {
+        Self { path, size, rect: None }
+    }
+
+    /// Its size on screen: 2x, or 1x if that won't fit in a slot.
+    pub fn shown(&self) -> Vec2 {
+        if self.size.max_element() * 2.0 <= ICON_ROOM { self.size * 2.0 } else { self.size }
+    }
+
+    /// Points `image` at this icon, if it isn't already.
+    pub fn apply(&self, image: &mut ImageNode, assets: &AssetServer) {
+        let handle = assets.load(self.path);
+        if image.image != handle {
+            image.image = handle;
+        }
+        if image.rect != self.rect {
+            image.rect = self.rect;
+        }
+    }
+}
+
 /// What a slot can hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Item {
@@ -82,25 +124,35 @@ pub enum Item {
     Food,
     /// A treadmill, put down on the floor.
     Treadmill,
+    /// A weapon, armour or a hat for a pet to wear.
+    Gear(Gear),
 }
 
 impl Item {
-    /// The icon and its size in pixels.
-    pub fn icon(self) -> (&'static str, Vec2) {
+    pub fn icon(self) -> Icon {
         match self {
-            Item::Hand => ("ui/tool_hand.png", Vec2::new(16.0, 16.0)),
-            Item::Trash => ("ui/tool_trash.png", Vec2::new(16.0, 16.0)),
-            Item::Food => ("ui/tool_food.png", Vec2::new(22.0, 14.0)),
-            Item::Treadmill => ("ui/item_treadmill.png", Vec2::new(22.0, 16.0)),
+            Item::Hand => Icon::new("ui/tool_hand.png", Vec2::new(16.0, 16.0)),
+            Item::Trash => Icon::new("ui/tool_trash.png", Vec2::new(16.0, 16.0)),
+            Item::Food => Icon::new("ui/tool_food.png", Vec2::new(22.0, 14.0)),
+            Item::Treadmill => Icon::new("ui/item_treadmill.png", Vec2::new(22.0, 16.0)),
+            Item::Gear(g) => g.icon(),
         }
     }
 
-    pub fn name(self) -> &'static str {
+    pub fn name(self) -> String {
         match self {
-            Item::Hand => "Hand",
-            Item::Trash => "Trash",
-            Item::Food => "Food",
-            Item::Treadmill => "Treadmill",
+            Item::Hand => "Hand".into(),
+            Item::Trash => "Trash".into(),
+            Item::Food => "Food".into(),
+            Item::Treadmill => "Treadmill".into(),
+            Item::Gear(g) => g.name(),
+        }
+    }
+
+    pub fn gear(self) -> Option<Gear> {
+        match self {
+            Item::Gear(g) => Some(g),
+            _ => None,
         }
     }
 
@@ -468,6 +520,7 @@ fn drag_slots(
     slots: Query<(&Slot, &Hovered)>,
     assets: Res<AssetServer>,
     mut icon: Query<(&mut ImageNode, &mut Node), With<DragIcon>>,
+    mut dropped: MessageWriter<SlotDropped>,
 ) {
     let cursor = windows.single().ok().and_then(|w| w.cursor_position());
     let Ok((mut image, mut node)) = icon.single_mut() else {
@@ -487,6 +540,8 @@ fn drag_slots(
         if state.dragging {
             if let Some((target, _)) = slots.iter().find(|(_, h)| h.0) {
                 inv.move_slot(state.from, target.0);
+            } else {
+                dropped.write(SlotDropped { slot: state.from });
             }
         } else {
             inv.selected = state.from;
@@ -501,16 +556,14 @@ fn drag_slots(
         state.dragging = true;
     }
     if let (true, Some(c), Some(stack)) = (state.dragging, cursor, inv.slots[state.from]) {
-        let (path, size) = stack.item.icon();
-        let handle = assets.load(path);
-        if image.image != handle {
-            image.image = handle;
-        }
+        let icon = stack.item.icon();
+        icon.apply(&mut image, &assets);
+        let size = icon.shown();
         node.display = Display::Flex;
-        node.width = Val::Px(size.x * 2.0);
-        node.height = Val::Px(size.y * 2.0);
-        node.left = Val::Px(c.x - size.x);
-        node.top = Val::Px(c.y - size.y);
+        node.width = Val::Px(size.x);
+        node.height = Val::Px(size.y);
+        node.left = Val::Px(c.x - size.x / 2.0);
+        node.top = Val::Px(c.y - size.y / 2.0);
     }
 }
 
@@ -594,17 +647,15 @@ fn draw_slots(
             }
             continue;
         };
-        let (path, size) = stack.item.icon();
-        let handle = assets.load(path);
-        if image.image != handle {
-            image.image = handle;
-        }
+        let art = stack.item.icon();
+        art.apply(&mut image, &assets);
+        let size = art.shown();
         // The slot being dragged shows faded where it was.
         let alpha = if dragged == Some(icon.0) { 0.35 } else { 1.0 };
         if image.color.alpha() != alpha {
             image.color = Color::WHITE.with_alpha(alpha);
         }
-        let (w, h) = (Val::Px(size.x * 2.0), Val::Px(size.y * 2.0));
+        let (w, h) = (Val::Px(size.x), Val::Px(size.y));
         if node.display != Display::Flex || node.width != w || node.height != h {
             node.display = Display::Flex;
             node.width = w;
@@ -643,13 +694,11 @@ fn held_cursor(
         }
         return;
     };
-    let (path, size) = tool.0.icon();
-    let handle = assets.load(path);
-    if image.image != handle {
-        image.image = handle;
-        node.width = Val::Px(size.x * 2.0);
-        node.height = Val::Px(size.y * 2.0);
-    }
+    let icon = tool.0.icon();
+    icon.apply(&mut image, &assets);
+    let size = icon.shown();
+    node.width = Val::Px(size.x);
+    node.height = Val::Px(size.y);
     node.display = Display::Flex;
     node.left = Val::Px(cursor.x + CURSOR_ICON_OFFSET.x);
     node.top = Val::Px(cursor.y + CURSOR_ICON_OFFSET.y);

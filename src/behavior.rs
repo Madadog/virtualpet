@@ -18,6 +18,7 @@
 use bevy::prelude::*;
 
 use crate::CarriedByCursor;
+use crate::gear::Perk;
 use crate::room::RoomId;
 use crate::rts::NavigationDestination;
 use crate::virtualpet::VirtualPet;
@@ -149,7 +150,8 @@ fn decide(
                 da.total_cmp(&db)
             });
         if let Some((tf, _, mut treadmill)) = nearest {
-            treadmill.pending += GOLD_PER_SEC * dt;
+            // A brimmed hat earns more.
+            treadmill.pending += GOLD_PER_SEC * dt * (1.0 + pet.gear.perk(Perk::Gold));
             treadmill.in_use = true;
             // Hop onto the belt, unless walking somewhere (e.g. off it).
             if nav.is_none_or(|n| n.0.is_none()) {

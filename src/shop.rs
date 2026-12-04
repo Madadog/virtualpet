@@ -10,13 +10,21 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 
 use crate::gold::{COIN_GLYPH, CoinArt, DIGITS, Gold, burst};
+use crate::gear::{Gear, GearKind, GearSlot};
 use crate::inventory::{Inventory, Item};
 use crate::room::{RoomId, Rooms};
 use crate::roomgen::{RoomShape, RoomStyle, WallPattern};
 
 /// What the six spots hold, left to right along the top row then the bottom;
 /// `None` is an empty spot.
-pub const STOCK: [Option<Item>; SPOTS] = [Some(Item::Food), Some(Item::Treadmill), None, None, None, None];
+pub const STOCK: [Option<Item>; SPOTS] = [
+    Some(Item::Food),
+    Some(Item::Treadmill),
+    Some(Item::Gear(Gear { kind: GearKind::Cap, tier: 1 })),
+    Some(Item::Gear(Gear { kind: GearKind::Dagger, tier: 1 })),
+    Some(Item::Gear(Gear { kind: GearKind::Sling, tier: 1 })),
+    Some(Item::Gear(Gear { kind: GearKind::Mail, tier: 1 })),
+];
 pub const SPOTS: usize = SHELF_COLS * SHELF_ROWS;
 
 /// The shelf art (`obj/shop_shelf.png`): cubbies `CUBBY` px inside, with
@@ -50,6 +58,12 @@ pub fn price(item: Item) -> u32 {
     match item {
         Item::Food => 5,
         Item::Treadmill => 100,
+        Item::Gear(g) => match g.kind.slot() {
+            GearSlot::Hat => 30,
+            GearSlot::Melee => 40,
+            GearSlot::Ranged => 60,
+            GearSlot::Armour => 80,
+        },
         Item::Hand | Item::Trash => 0,
     }
 }
@@ -133,11 +147,11 @@ pub fn decorate_shop(commands: &mut Commands, assets: &AssetServer, room: Entity
             spot.insert(Pickable::IGNORE);
             continue;
         };
-        let (path, icon) = item.icon();
-        let icon = icon.as_uvec2();
+        let art = item.icon();
+        let icon = art.size.as_uvec2();
         let at = shape.sprite_center(cx + (CUBBY.x - icon.x) as i32 / 2, floor - icon.y as i32, icon);
         spot.insert((Pickable::default(), Hovered::default())).with_child((
-            Sprite::from_image(assets.load(path)),
+            Sprite { image: assets.load(art.path), rect: art.rect, ..default() },
             Transform::from_translation((at - cubby).extend(0.01)),
             Pickable::IGNORE,
         ));
@@ -344,7 +358,11 @@ fn update_tooltip(
         t.set_if_neq(Text::new(item.name()));
     }
     for mut t in &mut line {
-        t.set_if_neq(Text::new(format!("{} gold each · you have {}", price(item), inv.count(item))));
+        let about = match item.gear() {
+            Some(g) => format!("{} gold · {}", price(item), g.describe()),
+            None => format!("{} gold each · you have {}", price(item), inv.count(item)),
+        };
+        t.set_if_neq(Text::new(about));
     }
     let (text, color) = match blocker(item, gold.0, &inv) {
         Some(why) => (why, TIP_NO),

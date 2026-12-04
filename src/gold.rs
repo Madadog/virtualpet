@@ -307,9 +307,13 @@ fn track_widget(
 }
 
 /// Spawns a coin as a child of `room` (used for launches and for loading).
+///
+/// Only if the room is still there when the spawn is applied: a treadmill can
+/// fire a coin on the very frame a reload despawns its room, and that coin
+/// would be left floating on its own.
 pub fn spawn_coin(commands: &mut Commands, art: &CoinArt, room: Entity, room_id: RoomId, coin: Coin) {
     let shadow_y = -coin.height - 3.5;
-    commands.spawn((
+    let bundle = (
         Sprite::from_image(art.frames.first().cloned().unwrap_or_default()),
         Transform::from_translation(coin.drawn().extend(COIN_Z)),
         coin,
@@ -321,7 +325,12 @@ pub fn spawn_coin(commands: &mut Commands, art: &CoinArt, room: Entity, room_id:
             Transform::from_xyz(0.0, shadow_y, -0.05),
             CoinShadow,
         )],
-    ));
+    );
+    commands.queue(move |world: &mut World| {
+        if world.get_entity(room).is_ok() {
+            world.spawn(bundle);
+        }
+    });
 }
 
 /// Fires a coin off the back of each treadmill for every [`COIN_VALUE`] of gold

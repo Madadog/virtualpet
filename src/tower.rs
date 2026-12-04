@@ -33,6 +33,9 @@ use bevy::prelude::*;
 use bevy::sprite::Anchor;
 
 use crate::behavior::Plate;
+use crate::equip::Wielding;
+use crate::gear::{MeleeStyle, Perk, ShotStyle, loot};
+use crate::inventory::{Inventory, Item};
 use crate::gold::{CoinArt, burst};
 use crate::room::{
     CameraController, Door, DoorLink, Room, RoomArt, RoomDef, RoomId, Rooms, Wall, WorldDefs, focus_room,
@@ -376,6 +379,17 @@ impl EnemyKind {
     fn pet_reach(self) -> f32 {
         PET_REACH + self.size().x / 2.0
     }
+
+    /// The chance one drops a piece of gear.
+    pub fn loot_chance(self) -> f32 {
+        match self {
+            EnemyKind::Maggot => 0.03,
+            EnemyKind::Shadow => 0.06,
+            EnemyKind::Orb => 0.07,
+            EnemyKind::Brute => 0.15,
+            EnemyKind::Walker => 0.2,
+        }
+    }
 }
 
 /// How many enemies floor `n` has.
@@ -411,6 +425,12 @@ pub fn roster(n: u32) -> Vec<EnemyKind> {
 
 /// A tiny seeded generator, so a floor is the same every visit.
 struct Rng(u64);
+
+impl Default for Rng {
+    fn default() -> Self {
+        Self::new(0x5EED)
+    }
+}
 
 impl Rng {
     fn new(seed: u64) -> Self {
@@ -453,6 +473,10 @@ pub struct Enemy {
     /// Animation clock, and the hit blink.
     clock: f32,
     flash: f32,
+    /// Dazed by a hammer: does nothing until this runs out.
+    stun: f32,
+    /// Knocked back: sliding this way (px/s), slowing down.
+    knock: Vec2,
 }
 
 impl Enemy {
@@ -473,6 +497,8 @@ impl Enemy {
             moving: false,
             clock: seed * 3.0,
             flash: 0.0,
+            stun: 0.0,
+            knock: Vec2::ZERO,
         }
     }
 }
@@ -483,6 +509,21 @@ struct Shot {
     dir: Vec2,
     damage: f32,
     left: f32,
+}
+
+/// A pet's shot, flying along the floor (its sprite, a child, drawn at hand
+/// height).
+#[derive(Component)]
+struct PetShot {
+    dir: Vec2,
+    speed: f32,
+    damage: f32,
+    left: f32,
+    /// Enemies it can still go through.
+    pierce: u32,
+    blast: f32,
+    /// Enemies it's been through already.
+    hit: Vec<Entity>,
 }
 
 /// On a floor's room once its enemies have been spawned.
@@ -514,6 +555,19 @@ impl EnemyArt {
 }
 
 // --- The pet's side --------------------------------------------------------
+
+/// How high above the floor a pet's shots fly.
+const PET_SHOT_LIFT: f32 = 16.0;
+/// A hammer's slam: everything this close to where it lands is hit, knocked
+/// back and dazed.
+const SLAM_RADIUS: f32 = 22.0;
+const SLAM_KNOCK: f32 = 90.0;
+const SLAM_STUN: f32 = 0.6;
+/// How far past its reach a spear runs through enemies, and how wide.
+const PIERCE_LENGTH: f32 = 20.0;
+const PIERCE_WIDTH: f32 = 9.0;
+/// A rocket's blast pushes enemies away this hard.
+const BLAST_KNOCK: f32 = 70.0;
 
 /// Feet-to-feet distance from which the pet can hit.
 const PET_REACH: f32 = 6.0;
@@ -581,7 +635,7 @@ impl Plugin for TowerPlugin {
             .add_systems(Startup, load_art)
             .add_systems(
                 FixedUpdate,
-                (track_occupant, spawn_frontier, pet_fight, enemy_ai, fly_shots, settle_fights, climb, respawn)
+                (track_occupant, spawn_frontier, pet_fight, fly_pet_shots, enemy_ai, fly_shots, settle_fights, climb, respawn)
                     .chain()
                     .in_set(TowerSet),
             )
@@ -626,7 +680,7 @@ struct Reset<'w, 's> {
     rooms: ResMut<'w, Rooms>,
     room_q: Query<'w, 's, &'static Room>,
     cam: Query<'w, 's, &'static mut CameraController>,
-    fighting: Query<'w, 's, Entity, Or<(With<Enemy>, With<Shot>)>>,
+    fighting: Query<'w, 's, Entity, Or<(With<Enemy>, With<Shot>, With<PetShot>)>>,
     spawned: Query<'w, 's, Entity, With<FloorSpawned>>,
 }
 
@@ -776,15 +830,25 @@ fn pet_fight(
     time: Res<Time>,
     assets: Res<AssetServer>,
     mut tower: ResMut<Tower>,
-    mut pets: Query<(&Transform, &RoomId, &mut VirtualPet, &mut NavigationDestination)>,
-    mut enemies: Query<(&Transform, &RoomId, &mut Enemy), Without<VirtualPet>>,
+    mut rng: Local<Rng>,
+    mut pets: Query<(&Transform, &RoomId, &ChildOf, &mut VirtualPet, &mut NavigationDestination, Option<&mut Wielding>)>,
+    mut enemies: Query<(Entity, &Transform, &RoomId, &mut Enemy), Without<VirtualPet>>,
     plates: Query<(&Transform, &RoomId, &Plate), Without<VirtualPet>>,
 ) {
     let dt = time.delta_secs();
     tower.attack_cd = (tower.attack_cd - dt).max(0.0);
-    let Some((pet_tf, room, mut pet, mut nav)) = tower.occupant.and_then(|e| pets.get_mut(e).ok()) else {
+    let Some((pet_tf, room, parent, mut pet, mut nav, mut wielding)) = tower.occupant.and_then(|e| pets.get_mut(e).ok())
+    else {
         return;
     };
+    if let Some(w) = wielding.as_mut() {
+        w.swing += dt;
+    }
+    // Hair baubles: health back over time.
+    let regen = pet.gear.perk(Perk::Regen);
+    if regen > 0.0 && pet.health > 0.0 {
+        pet.health = (pet.health + pet.max_health() * regen * dt).min(pet.max_health());
+    }
     if tower.climbing.is_some() {
         return;
     }
@@ -806,36 +870,189 @@ fn pet_fight(
         }
     }
 
-    let Some((enemy_tf, _, mut enemy)) = enemies
-        .iter_mut()
-        .filter(|(_, r, e)| *r == room && e.hp > 0.0)
-        .min_by(|(a, ..), (b, ..)| {
-            let da = a.translation.truncate().distance_squared(pos);
-            let db = b.translation.truncate().distance_squared(pos);
-            da.total_cmp(&db)
-        })
+    let Some((target, at, kind)) = enemies
+        .iter()
+        .filter(|(_, _, r, e)| *r == room && e.hp > 0.0)
+        .map(|(e, tf, _, enemy)| (e, tf.translation.truncate(), enemy.kind))
+        .min_by(|(_, a, _), (_, b, _)| a.distance_squared(pos).total_cmp(&b.distance_squared(pos)))
     else {
         return;
     };
-    let at = enemy_tf.translation.truncate();
-    let reach = enemy.kind.pet_reach();
-    if pos.distance(at) > reach {
+    let gear = pet.gear;
+    let melee = gear.melee();
+    let ranged = gear.ranged();
+    let reach = kind.pet_reach() + melee.reach;
+    let dist = pos.distance(at);
+    let in_reach = dist <= reach;
+    // Out of reach, the ranged weapon's out (if there is one); in reach, the
+    // melee one. Switching is instant, but not mid-swing.
+    if let Some(w) = wielding.as_mut()
+        && w.progress() >= 1.0
+    {
+        w.ranged = !in_reach && ranged.is_some();
+    }
+    // Cap: quicker attacks. Beanie: cheaper ones. Sunglasses: critical hits.
+    let quick = 1.0 + gear.perk(Perk::AttackSpeed);
+    let thrift = 1.0 - gear.perk(Perk::Thrift);
+    let crit = if rng.unit() < gear.perk(Perk::Crit) { 2.0 } else { 1.0 };
+    let facing = (at - pos).normalize_or(Vec2::X);
+
+    if !in_reach {
         // Stand beside it, on the near side.
-        let goal = at + (pos - at).normalize_or(Vec2::X) * (reach - 4.0);
+        let goal = at - facing * (reach - 4.0).max(4.0);
         if nav.0.is_none_or(|g| g.distance(goal) > 3.0) {
             nav.0 = Some(goal);
         }
+        // Shoot on the way.
+        let Some(r) = ranged.filter(|r| dist <= r.range) else {
+            return;
+        };
+        if tower.attack_cd > 0.0 {
+            return;
+        }
+        let cooldown = r.cooldown / quick;
+        tower.attack_cd = cooldown;
+        let damage = pet.attack() * r.mult * (1.0 + gear.perk(Perk::RangedDamage)) * crit;
+        pet.energy = (pet.energy - ATTACK_ENERGY * cooldown / ATTACK_COOLDOWN * thrift).max(0.0);
+        let dir = Vec2::from_angle(rng.range(-r.spread, r.spread)).rotate(facing);
+        let shot = PetShot { dir, speed: r.speed, damage, left: r.range / r.speed, pierce: r.pierce, blast: r.blast, hit: Vec::new() };
+        commands.spawn((
+            Transform::from_translation((pos + dir * 6.0).extend(1.2)),
+            Visibility::default(),
+            shot,
+            *room,
+            ChildOf(parent.parent()),
+            children![(
+                Sprite { image: assets.load(r.style.art()), flip_y: dir.x < 0.0, ..default() },
+                Transform::from_xyz(0.0, PET_SHOT_LIFT, 0.0).with_rotation(Quat::from_rotation_z(dir.to_angle())),
+                Pickable::IGNORE,
+            )],
+        ));
+        if let Some(w) = wielding.as_mut() {
+            w.attack(true, cooldown);
+        }
+        let (sound, volume) = match r.style {
+            ShotStyle::Rock => ("sfx/scrape.ogg", 0.25),
+            ShotStyle::Arrow => ("sfx/sword2.ogg", 0.2),
+            ShotStyle::Bullet if r.cooldown < 0.2 => ("sfx/contact.ogg", 0.07),
+            ShotStyle::Bullet => ("sfx/contact.ogg", 0.25),
+            ShotStyle::Rocket => ("sfx/missile.ogg", 0.3),
+        };
+        play(&mut commands, &assets, sound, volume);
         return;
     }
     nav.0 = None;
     if tower.attack_cd > 0.0 {
         return;
     }
-    tower.attack_cd = ATTACK_COOLDOWN;
-    enemy.hp -= pet.attack();
-    enemy.flash = 0.12;
-    pet.energy = (pet.energy - ATTACK_ENERGY).max(0.0);
-    play(&mut commands, &assets, "sfx/thwack.ogg", 0.35);
+    let cooldown = melee.cooldown / quick;
+    tower.attack_cd = cooldown;
+    let damage = pet.attack() * melee.mult * (1.0 + gear.perk(Perk::MeleeDamage)) * crit;
+    for (entity, tf, r, mut enemy) in &mut enemies {
+        if r != room || enemy.hp <= 0.0 {
+            continue;
+        }
+        let d = tf.translation.truncate() - pos;
+        let hit = entity == target
+            || match melee.style {
+                MeleeStyle::Single => false,
+                // Everything in reach on the side it's facing.
+                MeleeStyle::Cleave => d.length() <= enemy.kind.pet_reach() + melee.reach + 4.0 && d.dot(facing) > 0.0,
+                // A line straight out ahead.
+                MeleeStyle::Pierce => {
+                    let along = d.dot(facing);
+                    along > 0.0 && along <= reach + PIERCE_LENGTH && d.perp_dot(facing).abs() < PIERCE_WIDTH
+                }
+                MeleeStyle::Slam => (d + pos).distance(at) <= SLAM_RADIUS,
+            };
+        if !hit {
+            continue;
+        }
+        enemy.hp -= damage;
+        enemy.flash = if crit > 1.0 { 0.25 } else { 0.12 };
+        if melee.style == MeleeStyle::Slam {
+            enemy.stun = SLAM_STUN;
+            enemy.knock = d.normalize_or(facing) * SLAM_KNOCK;
+        }
+    }
+    pet.energy = (pet.energy - ATTACK_ENERGY * cooldown / ATTACK_COOLDOWN * thrift).max(0.0);
+    if let Some(w) = wielding.as_mut() {
+        w.attack(false, cooldown);
+    }
+    let (sound, volume) = match gear.melee.map(|g| g.kind) {
+        Some(crate::gear::GearKind::Dagger) => ("sfx/sword3.ogg", 0.3),
+        Some(crate::gear::GearKind::Sword) => ("sfx/sword.ogg", 0.3),
+        Some(crate::gear::GearKind::Spear) => ("sfx/sword2.ogg", 0.3),
+        Some(crate::gear::GearKind::Hammer) => ("sfx/crush.ogg", 0.4),
+        _ => ("sfx/thwack.ogg", 0.35),
+    };
+    play(&mut commands, &assets, sound, volume);
+}
+
+/// The pet's shots fly until they hit something, leave the floor or run out
+/// of range. Arrows go through an enemy; rockets blow up.
+fn fly_pet_shots(
+    mut commands: Commands,
+    time: Res<Time>,
+    assets: Res<AssetServer>,
+    coin_art: Res<CoinArt>,
+    rooms: Res<Rooms>,
+    room_q: Query<&Room>,
+    images: Res<Assets<Image>>,
+    mut shots: Query<(Entity, &mut Transform, &GlobalTransform, &RoomId, &mut PetShot)>,
+    mut enemies: Query<(Entity, &Transform, &RoomId, &mut Enemy), Without<PetShot>>,
+) {
+    let dt = time.delta_secs();
+    for (entity, mut tf, global, room_id, mut shot) in &mut shots {
+        shot.left -= dt;
+        let pos = tf.translation.truncate() + shot.dir * shot.speed * dt;
+        tf.translation.x = pos.x;
+        tf.translation.y = pos.y;
+        let world = global.translation().truncate() + shot.dir * shot.speed * dt;
+        let struck = enemies
+            .iter()
+            .filter(|(e, _, r, enemy)| *r == room_id && enemy.hp > 0.0 && !shot.hit.contains(e))
+            .find(|(_, etf, _, enemy)| {
+                let d = etf.translation.truncate() - pos;
+                d.x.abs() < enemy.kind.size().x / 2.0 + 3.0 && d.y.abs() < 7.0
+            })
+            .map(|(e, ..)| e);
+        let map = rooms.by_id.get(room_id).and_then(|e| room_q.get(*e).ok()).and_then(|r| images.get(&r.collision));
+        let off_floor = map.is_some_and(|m| {
+            !is_walkable(pos, m) && !is_walkable(pos + Vec2::new(0.0, 4.0), m) && !is_walkable(pos - Vec2::new(0.0, 4.0), m)
+        });
+        let spent = shot.left <= 0.0 || off_floor;
+        if shot.blast > 0.0 && (struck.is_some() || spent) {
+            // Boom.
+            for (_, etf, r, mut enemy) in &mut enemies {
+                let d = etf.translation.truncate() - pos;
+                if r == room_id && enemy.hp > 0.0 && d.length() <= shot.blast {
+                    enemy.hp -= shot.damage;
+                    enemy.flash = 0.15;
+                    enemy.knock = d.normalize_or(shot.dir) * BLAST_KNOCK;
+                }
+            }
+            burst(&mut commands, &coin_art, world + Vec2::new(0.0, PET_SHOT_LIFT), 1.2);
+            play(&mut commands, &assets, "sfx/crush.ogg", 0.45);
+            commands.entity(entity).despawn();
+            continue;
+        }
+        if let Some(e) = struck
+            && let Ok((.., mut enemy)) = enemies.get_mut(e)
+        {
+            enemy.hp -= shot.damage;
+            enemy.flash = 0.12;
+            shot.hit.push(e);
+            if shot.pierce == 0 {
+                commands.entity(entity).despawn();
+                continue;
+            }
+            shot.pierce -= 1;
+        }
+        if spent {
+            commands.entity(entity).despawn();
+        }
+    }
 }
 
 /// Moves `pos` by `step` over walkable floor, sliding along walls.
@@ -872,6 +1089,8 @@ fn enemy_ai(
         return;
     };
     let pet_pos = pet_tf.translation.truncate();
+    // Armour and hats take some off every hit.
+    let gear = pet.gear;
     let Some((&room_entity, room)) = rooms.by_id.get(&pet_room).and_then(|e| room_q.get(*e).ok().map(|r| (e, r)))
     else {
         return;
@@ -890,6 +1109,18 @@ fn enemy_ai(
         enemy.special = (enemy.special - dt).max(0.0);
         enemy.moving = false;
         if room_id != pet_room || enemy.hp <= 0.0 {
+            continue;
+        }
+        if enemy.knock.length_squared() > 1.0 {
+            let pos = tf.translation.truncate();
+            if let Some(p) = walk(pos, enemy.knock * dt, map) {
+                tf.translation.x = p.x;
+                tf.translation.y = p.y;
+            }
+            enemy.knock *= (1.0 - 8.0 * dt).max(0.0);
+        }
+        if enemy.stun > 0.0 {
+            enemy.stun -= dt;
             continue;
         }
         let stats = enemy.kind.stats();
@@ -940,7 +1171,7 @@ fn enemy_ai(
                         step += toward * stats.speed * dt;
                     } else if enemy.cooldown <= 0.0 {
                         enemy.cooldown = stats.cooldown;
-                        hurt += enemy.damage;
+                        hurt += gear.mitigate(enemy.damage);
                     }
                 }
                 Brain::Windup(left) => {
@@ -956,7 +1187,7 @@ fn enemy_ai(
                     let mut hit = hit;
                     if !hit && dist < stats.reach {
                         hit = true;
-                        hurt += CHARGE_DAMAGE * enemy.damage / stats.damage;
+                        hurt += gear.mitigate(CHARGE_DAMAGE * enemy.damage / stats.damage);
                     }
                     match next {
                         Some(p) if left - dt > 0.0 => {
@@ -984,7 +1215,7 @@ fn enemy_ai(
                     step += toward * stats.speed * dt;
                 } else if enemy.cooldown <= 0.0 {
                     enemy.cooldown = stats.cooldown;
-                    hurt += enemy.damage;
+                    hurt += gear.mitigate(enemy.damage);
                 }
             }
         }
@@ -1025,7 +1256,7 @@ fn fly_shots(
             && *pet_room == room_id
             && pet_tf.translation.truncate().distance(next) < SHOT_HIT
         {
-            pet.health = (pet.health - shot.damage).max(0.0);
+            pet.health = (pet.health - pet.gear.mitigate(shot.damage)).max(0.0);
             tower.hurt = HURT_TIME;
             commands.entity(entity).despawn();
             continue;
@@ -1052,6 +1283,8 @@ fn settle_fights(
     indicators: Query<(), With<SelectionIndicator>>,
     mut pets: Query<(&GlobalTransform, &RoomId, &mut VirtualPet, &BaseTint)>,
     enemies: Query<(Entity, &GlobalTransform, &Enemy)>,
+    mut inv: ResMut<Inventory>,
+    mut rng: Local<Rng>,
     mut reset: Reset,
 ) {
     let Some(occupant) = tower.occupant else {
@@ -1067,7 +1300,25 @@ fn settle_fights(
         let at = global.translation().truncate();
         burst(&mut reset.commands, &coin_art, at + Vec2::new(0.0, enemy.kind.height() / 2.0), 0.45);
         reset.commands.entity(entity).despawn();
-        let levels = pet.gain_xp(enemy.xp);
+        // Now and then it drops gear (more often for a pet in a bucket hat).
+        let chance = enemy.kind.loot_chance() * (1.0 + pet.gear.perk(Perk::Loot));
+        if rng.unit() < chance {
+            let drop = loot(floor_of(room).unwrap_or(1), || rng.unit());
+            let (text, color) = if inv.add(Item::Gear(drop), 1) {
+                info!("{} found a {}", pet.name, drop.name());
+                (drop.name(), drop.color())
+            } else {
+                ("Bag full!".to_string(), Color::srgb(1.0, 0.5, 0.45))
+            };
+            if let Some((room_entity, r)) = reset.room(room) {
+                let local = at - r.center + Vec2::new(0.0, enemy.kind.height() + 8.0);
+                popup(&mut reset.commands, &art, room_entity, local, text, color);
+            }
+            play(&mut reset.commands, &assets, "sfx/notify.ogg", 0.5);
+        }
+        // A crown: more XP.
+        let xp = (enemy.xp as f32 * (1.0 + pet.gear.perk(Perk::Xp))).round() as u32;
+        let levels = pet.gain_xp(xp);
         if levels > 0 {
             let above = pet_tf.translation().truncate() + Vec2::new(0.0, 40.0);
             burst(&mut reset.commands, &coin_art, above - Vec2::new(0.0, 20.0), 1.2);
