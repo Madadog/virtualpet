@@ -37,6 +37,9 @@ use crate::{Carriable, CarriableKind, CarriedByCursor, ROOM_TRASH, is_walkable, 
 /// clear too.
 const TREADMILL_FOOTPRINT: [Vec2; 3] = [Vec2::ZERO, Vec2::new(-24.0, 0.0), Vec2::new(24.0, 0.0)];
 const TANK_FOOTPRINT: [Vec2; 3] = [Vec2::ZERO, Vec2::new(-14.0, 0.0), Vec2::new(14.0, 0.0)];
+/// A feeder, and the floor in front of it where it serves.
+const FEEDER_FOOTPRINT: [Vec2; 4] =
+    [Vec2::ZERO, Vec2::new(-10.0, 0.0), Vec2::new(10.0, 0.0), crate::feeder::SERVE];
 
 pub struct ToolPlugin;
 
@@ -69,6 +72,7 @@ pub fn footprint(item: Item) -> Option<&'static [Vec2]> {
         Item::Hand | Item::Trash => None,
         Item::Treadmill => Some(&TREADMILL_FOOTPRINT),
         Item::FishTank => Some(&TANK_FOOTPRINT),
+        Item::Feeder => Some(&FEEDER_FOOTPRINT),
         Item::Remains(..) => Some(&REMAINS_FOOTPRINT),
         Item::Food | Item::Plate | Item::Shard | Item::Gear(_) => Some(&[Vec2::ZERO]),
     }
@@ -86,6 +90,7 @@ pub fn put_down(commands: &mut Commands, room: Entity, assets: &AssetServer, roo
         Item::Plate => spawn_item(commands, room, assets, room_id, CarriableKind::Plate, at, 0.0),
         Item::Treadmill => spawn_item(commands, room, assets, room_id, CarriableKind::Treadmill, at, 0.0),
         Item::FishTank => spawn_item(commands, room, assets, room_id, CarriableKind::FishTank, at, 0.0),
+        Item::Feeder => spawn_item(commands, room, assets, room_id, CarriableKind::Feeder, at, 0.0),
         // Which piece it is goes by where it lands, for a mix.
         Item::Shard => habits::spawn_shard(commands, room, assets, room_id, at, (at.x + at.y).abs() as u32),
         Item::Remains(look, id) => habits::spawn_remains(commands, room, assets, room_id, at, look, id),
@@ -113,6 +118,7 @@ pub fn stored(
         CarriableKind::PlatePile => (Item::Plate, pile.map_or(1, |p| p.count)),
         CarriableKind::Treadmill => (Item::Treadmill, 1),
         CarriableKind::FishTank => (Item::FishTank, 1),
+        CarriableKind::Feeder => (Item::Feeder, 1),
         CarriableKind::Shard => (Item::Shard, 1),
         CarriableKind::Remains => {
             let r = remains?;

@@ -1,4 +1,4 @@
-//! The shop, through the start room's right-hand door: a shelf of six spots
+//! The shop, through the start room's right-hand door: a shelf of eight spots
 //! along its back wall, some stocked, each with a price tag. Clicking a
 //! stocked spot buys one for [`Gold`] and puts it in the [`Inventory`]; stock
 //! never runs out. Hovering a spot says what it is, what it costs and how
@@ -15,11 +15,13 @@ use crate::inventory::{Inventory, Item};
 use crate::room::{RoomId, Rooms};
 use crate::roomgen::{RoomShape, RoomStyle, WallPattern};
 
-/// What the six spots hold, left to right along the top row then the bottom;
-/// `None` is an empty spot.
+/// What the eight spots hold, left to right along the top row then the
+/// bottom; `None` is an empty spot.
 pub const STOCK: [Option<Item>; SPOTS] = [
     Some(Item::Food),
     Some(Item::Treadmill),
+    Some(Item::Feeder),
+    None,
     Some(Item::Gear(Gear { kind: GearKind::Cap, tier: 1 })),
     Some(Item::Gear(Gear { kind: GearKind::Dagger, tier: 1 })),
     Some(Item::Gear(Gear { kind: GearKind::Sling, tier: 1 })),
@@ -29,7 +31,7 @@ pub const SPOTS: usize = SHELF_COLS * SHELF_ROWS;
 
 /// The shelf art (`obj/shop_shelf.png`): cubbies `CUBBY` px inside, with
 /// boards `BOARD` px thick between and around them.
-const SHELF_COLS: usize = 3;
+const SHELF_COLS: usize = 4;
 const SHELF_ROWS: usize = 2;
 const CUBBY: UVec2 = UVec2::new(30, 26);
 const BOARD: u32 = 3;
@@ -57,6 +59,7 @@ pub fn price(item: Item) -> u32 {
     match item {
         Item::Food => 5,
         Item::Treadmill => 100,
+        Item::Feeder => 500,
         Item::Plate => 2,
         Item::FishTank => 150,
         Item::Gear(g) => match g.kind.slot() {
@@ -73,7 +76,7 @@ pub fn price(item: Item) -> u32 {
 /// shelf.
 pub fn shop_shape() -> RoomShape {
     RoomShape::new(
-        150,
+        180,
         96,
         40,
         RoomStyle {
@@ -392,12 +395,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_shop_has_six_spots_and_sells_food_and_treadmills() {
-        assert_eq!(STOCK.len(), 6);
+    fn the_shop_has_eight_spots_and_sells_food_treadmills_and_feeders() {
+        assert_eq!(STOCK.len(), 8);
         assert_eq!(price(Item::Food), 5);
         assert_eq!(price(Item::Treadmill), 100);
-        assert!(STOCK.contains(&Some(Item::Food)) && STOCK.contains(&Some(Item::Treadmill)));
-        assert_eq!(SHELF_SIZE, UVec2::new(102, 61), "shelf constants don't match the art");
+        assert_eq!(price(Item::Feeder), 500);
+        for item in [Item::Food, Item::Treadmill, Item::Feeder] {
+            assert!(STOCK.contains(&Some(item)), "{item:?} isn't for sale");
+        }
+        assert_eq!(SHELF_SIZE, UVec2::new(135, 61), "shelf constants don't match the art");
     }
 
     #[test]
@@ -414,7 +420,7 @@ mod tests {
 
     #[test]
     fn price_tags_fit_their_digits() {
-        for p in [5, 100] {
+        for p in [5, 100, 500] {
             let img = price_tag_image(p);
             assert_eq!(img.size(), tag_size(p));
         }

@@ -6,8 +6,9 @@
 //!   [`crate::behavior`]); one with none left can't run.
 //! - **Health** falls while a pet has no energy at all and slowly recovers
 //!   while it is well fed. A pet in poor health won't run either.
-//! - **Happiness** fades slowly, faster while running or tired, grows while a
-//!   well-fed, healthy pet rests, and gets a boost from every bite of food.
+//! - **Happiness** fades slowly, faster while running (except for Biscuit, who
+//!   loves it) or tired, grows while a well-fed, healthy pet rests, and gets
+//!   a boost from every bite of food.
 //!
 //! Fighting in the tower earns **XP**; enough of it raises the pet's
 //! **level**, which raises its damage and the most health and energy it can
@@ -43,6 +44,10 @@ const WELL_FED: f32 = 50.0;
 /// while resting content.
 const HAPPY_FADE: f32 = 0.12;
 const HAPPY_RUN: f32 = 0.2;
+/// What running does for Biscuit instead: he loves it.
+const HAPPY_RUN_DOG: f32 = 0.4;
+/// Below this Tama can't be bothered with treadmills.
+const TAMA_RUN_MOOD: f32 = 50.0;
 const HAPPY_TIRED: f32 = 0.4;
 const HAPPY_REST: f32 = 0.15;
 const TIRED: f32 = 25.0;
@@ -193,9 +198,12 @@ impl VirtualPet {
         gained
     }
 
-    /// Whether it has the energy and health to run on a treadmill.
+    /// Whether it has the energy and health to run on a treadmill (and, for
+    /// Tama, the heart for it).
     pub fn can_run(&self) -> bool {
-        self.energy > RUN_MIN_ENERGY && self.health > RUN_MIN_HEALTH
+        self.energy > RUN_MIN_ENERGY
+            && self.health > RUN_MIN_HEALTH
+            && (self.look != PetLook::Bob || self.happiness >= TAMA_RUN_MOOD)
     }
 
     /// Food units it could eat before it's full.
@@ -224,7 +232,7 @@ impl VirtualPet {
 
         let mut mood = -HAPPY_FADE;
         if running {
-            mood -= HAPPY_RUN;
+            mood += if self.look == PetLook::Retriever { HAPPY_RUN_DOG } else { -HAPPY_RUN };
         }
         if self.energy < TIRED {
             mood -= HAPPY_TIRED;
@@ -284,6 +292,23 @@ mod tests {
         let starved = pet.health;
         pet.tick(10.0, false);
         assert!(pet.health > starved, "health didn't recover once fed");
+    }
+
+    #[test]
+    fn biscuit_enjoys_running_and_glum_tama_wont() {
+        let mut biscuit = VirtualPet::new("Biscuit", PetLook::Retriever);
+        let before = biscuit.happiness;
+        biscuit.tick(10.0, true);
+        assert!(biscuit.happiness > before, "running didn't cheer Biscuit up");
+
+        let mut tama = VirtualPet::new("Tama", PetLook::Bob);
+        tama.happiness = TAMA_RUN_MOOD;
+        assert!(tama.can_run());
+        tama.happiness = TAMA_RUN_MOOD - 1.0;
+        assert!(!tama.can_run());
+        let mut pochi = VirtualPet::new("Pochi", PetLook::Girl);
+        pochi.happiness = 0.0;
+        assert!(pochi.can_run(), "only Tama minds");
     }
 
     #[test]

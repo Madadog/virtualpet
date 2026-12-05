@@ -123,6 +123,10 @@ pub enum Action {
     PetLevel(&'static str, u32),
     /// Set the named pet's health.
     PetHealth(&'static str, f32),
+    /// Set the named pet's energy.
+    PetEnergy(&'static str, f32),
+    /// Eat every plate in the world clean.
+    EmptyPlates,
     /// Put an item in the inventory.
     GiveItem(Item),
     /// Put gear straight on the named pet.
@@ -368,6 +372,19 @@ fn run_scenario(
             }
             true
         }
+        Action::PetEnergy(name, energy) => {
+            match pets.iter_mut().find(|(_, p, _)| p.name == name) {
+                Some((_, mut p, _)) => p.energy = energy,
+                None => warn!("scenario: no pet {name}"),
+            }
+            true
+        }
+        Action::EmptyPlates => {
+            for mut plate in &mut world.plates {
+                plate.food = 0.0;
+            }
+            true
+        }
         Action::TakeOff(name, slot) => {
             match pets.iter_mut().find(|(_, p, _)| p.name == name) {
                 Some((_, mut p, _)) => {
@@ -465,6 +482,7 @@ struct ScenarioWorld<'w, 's> {
     coin_art: Res<'w, crate::gold::CoinArt>,
     coin_rng: ResMut<'w, crate::gold::CoinRng>,
     tower: Option<Res<'w, crate::tower::Tower>>,
+    plates: Query<'w, 's, &'static mut crate::behavior::Plate>,
 }
 
 /// Where synthetic mouse input is written: the typed messages and the

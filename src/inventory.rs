@@ -153,6 +153,8 @@ pub enum Item {
     Plate,
     /// The fish tank, fish and all.
     FishTank,
+    /// An automatic feeder (see [`crate::feeder`]).
+    Feeder,
     /// A piece of a smashed plate.
     Shard,
     /// What's left of a pet: whose, and which remains they are (pets
@@ -172,6 +174,7 @@ impl Item {
             Item::Treadmill => Icon::new("ui/item_treadmill.png", Vec2::new(22.0, 16.0)),
             Item::Plate => Icon::new("obj/plate.png", Vec2::new(22.0, 14.0)),
             Item::FishTank => Icon::new("ui/item_fish_tank.png", Vec2::new(18.0, 20.0)),
+            Item::Feeder => Icon::new("ui/item_feeder.png", Vec2::new(16.0, 22.0)),
             Item::Shard => Icon::new("obj/plate_shard_0.png", Vec2::new(8.0, 5.0)),
             Item::Remains(look, _) => match look {
                 PetLook::Girl => Icon::new("ui/remains_girl.png", Vec2::new(27.0, 12.0)),
@@ -191,6 +194,7 @@ impl Item {
             Item::Treadmill => "Treadmill".into(),
             Item::Plate => "Empty plate".into(),
             Item::FishTank => "Fish tank".into(),
+            Item::Feeder => "Automatic feeder".into(),
             Item::Shard => "Broken plate".into(),
             Item::Remains(look, _) => format!("{}'s remains", crate::PET_NAMES[look.index()]),
             Item::Gear(g) => g.name(),

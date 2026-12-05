@@ -35,6 +35,7 @@ mod fx;
 mod gear;
 mod gold;
 mod habits;
+mod feeder;
 mod layout;
 mod moods;
 mod outline;
@@ -102,7 +103,7 @@ fn main() {
         shop::ShopPlugin,
         petcard::PetCardPlugin,
     ))
-    .add_plugins((tower::TowerPlugin, equip::EquipPlugin, travel::TravelPlugin, habits::HabitsPlugin, DepthPlugin, fx::FxPlugin, moods::MoodsPlugin))
+    .add_plugins((tower::TowerPlugin, equip::EquipPlugin, travel::TravelPlugin, habits::HabitsPlugin, DepthPlugin, fx::FxPlugin, moods::MoodsPlugin, feeder::FeederPlugin))
     .insert_resource(ClearColor(Color::srgb(0.9, 0.9, 0.9)))
     .insert_resource(Cursor {
         carrying: None,
@@ -149,17 +150,17 @@ fn scenario(name: &str) -> Vec<Action> {
                 // Buy the four rusty pieces: cap, dagger, slingshot, mail.
                 Action::Focus(ROOM_SHOP),
                 Action::Wait(40),
-                Action::CursorToShopSpot(3),
+                Action::CursorToShopSpot(5),
                 Action::Wait(4),
                 Action::Shot("01_shop_dagger"),
-                Action::Click,
-                Action::CursorToShopSpot(2),
-                Action::Wait(2),
                 Action::Click,
                 Action::CursorToShopSpot(4),
                 Action::Wait(2),
                 Action::Click,
-                Action::CursorToShopSpot(5),
+                Action::CursorToShopSpot(6),
+                Action::Wait(2),
+                Action::Click,
+                Action::CursorToShopSpot(7),
                 Action::Wait(2),
                 Action::Click,
                 // Some finds from higher up the tower.
@@ -290,6 +291,45 @@ fn scenario(name: &str) -> Vec<Action> {
             steps.push(Action::Exit);
             steps
         }
+        "feeder" => vec![
+            Action::WaitReady,
+            Action::Wait(40),
+            Action::UnlockAll,
+            Action::GiveGold(600.0),
+            // Buy one off the new top shelf.
+            Action::Focus(ROOM_SHOP),
+            Action::Wait(40),
+            Action::CursorToShopSpot(2),
+            Action::Wait(4),
+            Action::Shot("f1_shop_feeder"),
+            Action::Click,
+            Action::Wait(20),
+            // Put it down at home.
+            Action::Focus(ROOM_HOME),
+            Action::Wait(40),
+            Action::SelectSlot(3),
+            Action::CursorTo(ROOM_HOME, Vec2::new(-45.0, -62.0)),
+            Action::Wait(2),
+            Action::Click,
+            Action::SelectSlot(0),
+            Action::CursorToScreen(Vec2::new(620.0, 60.0)),
+            Action::Wait(10),
+            Action::Shot("f2_placed"),
+            // Everyone's hungry, and there's no food out: the 100 gold left
+            // pays for two meals and a bit.
+            Action::EmptyPlates,
+            Action::PetEnergy("Pochi", 10.0),
+            Action::PetEnergy("Biscuit", 10.0),
+            Action::PetEnergy("Tama", 10.0),
+            Action::Wait(150),
+            Action::Shot("f3_served"),
+            Action::Wait(900),
+            Action::Shot("f4_tama_came_over"),
+            Action::Overview(true),
+            Action::Wait(60),
+            Action::Shot("f5_overview"),
+            Action::Exit,
+        ],
         "moods" => {
             use gear::{Gear, GearKind as K, GearSlot};
             vec![
@@ -1083,6 +1123,8 @@ pub enum CarriableKind {
     Plate,
     Treadmill,
     FishTank,
+    /// Serves pets food on demand (see [`feeder`]).
+    Feeder,
     /// A stack of empty plates (see [`habits`]).
     PlatePile,
     /// A piece of a smashed plate.
@@ -1492,6 +1534,7 @@ pub(crate) fn spawn_item(
             let gear = gear::Gear::new(gear::GearKind::Cap, 1);
             tools::spawn_gear(commands, room, asset_server, room_id, local_pos, gear)
         }
+        CarriableKind::Feeder => feeder::spawn_feeder(commands, room, asset_server, room_id, local_pos),
         CarriableKind::FishTank => {
             // Anchored at its base, so its position is where it stands on the
             // floor — that's the point checked when it is set down. A fish
