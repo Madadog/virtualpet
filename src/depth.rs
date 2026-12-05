@@ -109,14 +109,17 @@ fn add_shadows(
 ) {
     for (entity, caster) in &casters {
         let image = art.0.entry(caster.width).or_insert_with(|| images.add(shadow_image(caster.width))).clone();
-        commands.entity(entity).with_child((
-            Sprite::from_image(image),
-            Anchor::CENTER,
-            Transform::default(),
-            Pickable::IGNORE,
-            FloorDecal,
-            Shadow,
-        ));
+        // Unless it's gone already (a shot that hit as it was fired).
+        commands.entity(entity).queue_silenced(move |mut caster: EntityWorldMut| {
+            caster.with_child((
+                Sprite::from_image(image),
+                Anchor::CENTER,
+                Transform::default(),
+                Pickable::IGNORE,
+                FloorDecal,
+                Shadow,
+            ));
+        });
     }
 }
 

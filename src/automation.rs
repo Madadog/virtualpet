@@ -153,7 +153,10 @@ pub struct ScenarioPlugin {
 impl Plugin for ScenarioPlugin {
     fn build(&self, app: &mut App) {
         fs::create_dir_all(SHOT_DIR).ok();
-        app.insert_resource(AutomationActive)
+        // A command that fails (say, on an entity that's gone) panics in a
+        // release build; make it fail the run here too, not just warn.
+        app.insert_resource(bevy::ecs::error::FallbackErrorHandler(bevy::ecs::error::panic))
+            .insert_resource(AutomationActive)
             .insert_resource(ScenarioRunner {
                 actions: self.actions.clone(),
                 index: 0,

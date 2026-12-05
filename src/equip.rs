@@ -540,20 +540,26 @@ enum Worn {
 #[derive(Component)]
 struct Dressed;
 
+/// Gives each new pet the sprites its gear is drawn with. A pet can be gone
+/// by the time that happens (one loaded already starved, say): then there's
+/// nothing to dress.
 fn dress_pets(mut commands: Commands, pets: Query<Entity, (With<VirtualPet>, Without<Dressed>)>) {
     for pet in &pets {
-        commands.entity(pet).insert((Dressed, Wielding::default()));
-        for (worn, z) in [(Worn::Armour, ARMOUR_Z), (Worn::Hat, HAT_Z), (Worn::Weapon, WEAPON_Z)] {
-            commands.spawn((
-                Sprite::default(),
-                Anchor::default(),
-                Transform::from_xyz(0.0, 0.0, z),
-                Visibility::Hidden,
-                Pickable::IGNORE,
-                worn,
-                ChildOf(pet),
-            ));
-        }
+        commands.entity(pet).queue_silenced(|mut pet: EntityWorldMut| {
+            pet.insert((Dressed, Wielding::default()));
+            pet.with_children(|parts| {
+                for (worn, z) in [(Worn::Armour, ARMOUR_Z), (Worn::Hat, HAT_Z), (Worn::Weapon, WEAPON_Z)] {
+                    parts.spawn((
+                        Sprite::default(),
+                        Anchor::default(),
+                        Transform::from_xyz(0.0, 0.0, z),
+                        Visibility::Hidden,
+                        Pickable::IGNORE,
+                        worn,
+                    ));
+                }
+            });
+        });
     }
 }
 
@@ -683,6 +689,26 @@ mod tests {
         let mut w = Wielding::default();
         w.attack(false, 0.8);
         assert_eq!(w.progress(), 0.0);
+    }
+
+    /// A pet gone in the same frame it's dressed (a save loaded with its pets
+    /// already starved) is left alone, rather than failing a command, which
+    /// a release build panics over.
+    #[test]
+    fn a_pet_gone_before_it_is_dressed_is_no_error() {
+        fn starve_all(mut commands: Commands, pets: Query<Entity, With<VirtualPet>>) {
+            for pet in &pets {
+                commands.entity(pet).despawn();
+            }
+        }
+        let mut app = App::new();
+        app.insert_resource(bevy::ecs::error::FallbackErrorHandler(bevy::ecs::error::panic));
+        // Both see the pet; the despawn goes through first.
+        app.add_systems(Update, (starve_all, dress_pets).chain_ignore_deferred());
+        app.world_mut().spawn(VirtualPet::new("A", crate::virtualpet::PetLook::Bob));
+        app.update();
+        assert_eq!(app.world_mut().query::<&VirtualPet>().iter(app.world()).count(), 0);
+        assert_eq!(app.world_mut().query::<&Worn>().iter(app.world()).count(), 0);
     }
 
     #[test]

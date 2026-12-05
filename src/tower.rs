@@ -1689,11 +1689,11 @@ fn walk_in(
         if !there {
             // Still on the way, or not going after all.
             if nav.0.is_none() && !travelling {
-                commands.entity(pet_entity).remove::<HeadingIn>();
+                commands.entity(pet_entity).try_remove::<HeadingIn>();
             }
             continue;
         }
-        commands.entity(pet_entity).remove::<HeadingIn>();
+        commands.entity(pet_entity).try_remove::<HeadingIn>();
         if entered {
             continue;
         }

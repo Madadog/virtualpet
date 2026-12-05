@@ -198,11 +198,11 @@ fn sulk(
             && if sulking { pet.happiness < CHEERED_UP } else { pet.happiness <= 0.0 };
         if want && !sulking {
             info!("{} sits down in a sulk", pet.name);
-            commands.entity(entity).insert(Sulking);
+            commands.entity(entity).try_insert(Sulking);
             raise(&mut commands, entity);
         } else if !want && sulking {
             info!("{} gets up again", pet.name);
-            commands.entity(entity).remove::<Sulking>();
+            commands.entity(entity).try_remove::<Sulking>();
         }
     }
 }
@@ -213,7 +213,7 @@ pub fn stay_put(mut commands: Commands, mut pets: Query<(Entity, &mut Navigation
         if nav.0.is_some() {
             nav.0 = None;
         }
-        commands.entity(entity).remove::<(Travel, HeadingIn)>();
+        commands.entity(entity).try_remove::<(Travel, HeadingIn)>();
     }
 }
 
