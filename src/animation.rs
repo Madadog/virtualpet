@@ -62,6 +62,8 @@ impl SpriteAnimator {
 pub enum AnimationIndex {
     Idle = 0,
     Walking = 1,
+    /// Sitting on the floor (Tama, sulking).
+    Sitting = 2,
 }
 
 #[derive(Clone, Debug)]

@@ -3,7 +3,7 @@
 //! - Pochi (the girl in the yellow jumper) is tidy: she carries empty plates
 //!   to a pile, which the trash can takes away in one click.
 //! - Mochi (scruffy hair, a glare and a grin) throws empty plates; they
-//!   shatter into shards that each need sweeping up. While nobody's watching
+//!   shatter into shards that each need picking up. While nobody's watching
 //!   her room she also pockets any coins lying nearby, and only lets go of
 //!   them when she dies.
 //! - A pet that dies leaves its remains behind, grey and lying down, and is
@@ -17,8 +17,8 @@ use bevy::prelude::*;
 use bevy::sprite::Anchor;
 
 use crate::behavior::{PetActivity, Plate};
+use crate::depth::{ShadowCaster, YSort};
 use crate::gold::{CoinArt, CoinRng, Coin, CoinState, burst, spawn_coin};
-use crate::inventory::{Item, Tool};
 use crate::room::{Room, RoomId, Rooms};
 use crate::rts::{NavigationDestination, RtsController, SelectionIndicator, deselect};
 use crate::tower::{RESPAWN_TIME, Respawn, Tower, floor_of};
@@ -29,7 +29,7 @@ use crate::{BaseTint, Carriable, CarriableKind, CarriedByCursor, is_walkable, ne
 /// How close a pet gets to pick something up.
 const REACH: f32 = 10.0;
 /// A plate in a pet's hands, above its feet.
-const HAND: Vec3 = Vec3::new(0.0, 14.0, 0.1);
+const HAND: Vec3 = Vec3::new(0.0, 14.0, crate::depth::OVER * 0.8);
 /// How far a pile's plates sit above each other, and how many show.
 const PILE_STEP: f32 = 2.0;
 const PILE_SHOWN: u32 = 10;
@@ -49,8 +49,7 @@ impl Plugin for HabitsPlugin {
             FixedUpdate,
             (plate_chores, hoard_coins).after(crate::behavior::seek_treadmill).before(crate::sprite_movement),
         )
-        .add_systems(Update, (fly_thrown, stack_piles, grey_remains, starve))
-        .add_observer(sweep_shard);
+        .add_systems(Update, (fly_thrown, fly_flung, stack_piles, grey_remains, starve));
     }
 }
 
@@ -75,10 +74,21 @@ pub struct PlatePile {
 #[derive(Component, Clone, Copy, Debug)]
 pub struct Shard(pub u32);
 
-/// What's left of a pet that died.
+/// What's left of a pet that died: whose, and an id of their own, so pets
+/// remember which remains they've seen (see [`crate::moods`]).
 #[derive(Component, Clone, Copy, Debug)]
 pub struct Remains {
     pub look: PetLook,
+    pub id: u32,
+}
+
+/// A fresh id for new remains.
+pub fn new_remains_id() -> u32 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos() ^ d.as_secs() as u32);
+    // Never 0, which old saves' remains have.
+    (now.wrapping_add(NEXT.fetch_add(7919, Ordering::Relaxed))).max(1)
 }
 
 /// Remains already drawn in grey.
@@ -99,6 +109,36 @@ struct Chore {
     carrying: bool,
 }
 
+/// Let go of faster than this (px/s), remains fly on.
+pub const FLING_SPEED: f32 = 140.0;
+/// Pull down on flung remains (px/s²), and what's left of their speed after a
+/// bounce off the floor or a wall.
+const FLING_GRAVITY: f32 = 420.0;
+const FLOOR_BOUNCE: f32 = 0.45;
+const WALL_BOUNCE: f32 = 0.6;
+/// Sliding along the floor slows them this much per second.
+const FLOOR_DRAG: f32 = 5.0;
+/// The most a fling carries over, px/s.
+const FLING_MAX: f32 = 600.0;
+
+/// Remains let go of at speed: flying over the floor at `ground`, `height`
+/// above it, bouncing off the floor and walls until they settle.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct Flung {
+    pub ground: Vec2,
+    vel: Vec2,
+    height: f32,
+    vz: f32,
+}
+
+impl Flung {
+    /// Off from `at` at `vel`, tossed up a little with the speed of it.
+    pub fn new(at: Vec2, vel: Vec2) -> Self {
+        let vel = vel.clamp_length_max(FLING_MAX);
+        Self { ground: at, vel, height: 2.0, vz: 40.0 + vel.length() * 0.25 }
+    }
+}
+
 /// A plate flying through the air, to break where it lands.
 #[derive(Component)]
 struct Thrown {
@@ -111,9 +151,10 @@ struct Thrown {
 #[derive(Component)]
 struct Fetching(Entity);
 
-/// The pile's plates: the bottom one is the pile itself.
-fn pile_sprite(assets: &AssetServer) -> Sprite {
-    Sprite::from_image(assets.load("obj/plate.png"))
+/// The pile's plates: the bottom one is the pile itself. Like a plate, it
+/// stands on its bottom edge.
+fn pile_sprite(assets: &AssetServer) -> (Sprite, Anchor) {
+    (Sprite::from_image(assets.load("obj/plate.png")), Anchor::BOTTOM_CENTER)
 }
 
 /// Spawns a pile of `count` empty plates.
@@ -121,6 +162,8 @@ pub fn spawn_pile(commands: &mut Commands, room: Entity, assets: &AssetServer, i
     commands.spawn((
         pile_sprite(assets),
         Transform::from_xyz(at.x, at.y, 0.5),
+        YSort::default(),
+        ShadowCaster { width: 18 },
         Carriable { weight: 2 },
         Pickable::default(),
         CarriableKind::PlatePile,
@@ -135,7 +178,10 @@ pub fn spawn_shard(commands: &mut Commands, room: Entity, assets: &AssetServer, 
     let which = which % 3;
     commands.spawn((
         Sprite::from_image(assets.load(format!("obj/plate_shard_{which}.png"))),
+        Anchor::BOTTOM_CENTER,
         Transform::from_xyz(at.x, at.y, 0.3),
+        YSort::default(),
+        Carriable { weight: 1 },
         Pickable::default(),
         CarriableKind::Shard,
         Shard(which),
@@ -146,7 +192,15 @@ pub fn spawn_shard(commands: &mut Commands, room: Entity, assets: &AssetServer, 
 
 /// Spawns a pet's remains: its sprite lying on its side (the dog on its
 /// back), turned grey once the art is in (see [`grey_remains`]).
-pub fn spawn_remains(commands: &mut Commands, room: Entity, assets: &AssetServer, id: RoomId, at: Vec2, look: PetLook) {
+pub fn spawn_remains(
+    commands: &mut Commands,
+    room: Entity,
+    assets: &AssetServer,
+    room_id: RoomId,
+    at: Vec2,
+    look: PetLook,
+    id: u32,
+) {
     let image = assets.load(format!("obj/{}_idle1.png", look.sprite_prefix()));
     let dog = look == PetLook::Retriever;
     let (anchor, turn) = if dog {
@@ -160,10 +214,13 @@ pub fn spawn_remains(commands: &mut Commands, room: Entity, assets: &AssetServer
         Sprite { image, flip_y: dog, ..default() },
         Anchor(anchor),
         Transform::from_xyz(at.x, at.y, 0.6).with_rotation(turn),
+        YSort::default(),
+        ShadowCaster { width: 30 },
+        Carriable { weight: 3 },
         Pickable::default(),
         CarriableKind::Remains,
-        Remains { look },
-        id,
+        Remains { look, id },
+        room_id,
         ChildOf(room),
     ));
 }
@@ -363,6 +420,77 @@ fn fly_thrown(
     }
 }
 
+/// Flies flung remains over the floor: they bounce off it, and off the
+/// walls, slide to a stop, and lie where they end up.
+fn fly_flung(
+    mut commands: Commands,
+    time: Res<Time>,
+    assets: Res<AssetServer>,
+    rooms: Res<Rooms>,
+    room_q: Query<&Room>,
+    images: Res<Assets<Image>>,
+    mut flung: Query<(Entity, &mut Flung, &mut Transform, &RoomId, Option<&Children>), Without<CarriedByCursor>>,
+    mut shadows: Query<&mut Transform, (With<crate::depth::Shadow>, Without<Flung>)>,
+) {
+    let dt = time.delta_secs().min(0.05);
+    for (e, mut f, mut tf, room, children) in &mut flung {
+        let map = rooms.by_id.get(room).and_then(|r| room_q.get(*r).ok()).and_then(|r| images.get(&r.collision));
+        f.vz -= FLING_GRAVITY * dt;
+        f.height += f.vz * dt;
+        let mut thud = false;
+        if f.height <= 0.0 {
+            f.height = 0.0;
+            if f.vz < -60.0 {
+                f.vz = -f.vz * FLOOR_BOUNCE;
+                f.vel *= 0.8;
+                thud = true;
+            } else {
+                f.vz = 0.0;
+            }
+        }
+        if f.height == 0.0 && f.vz == 0.0 {
+            f.vel *= (1.0 - FLOOR_DRAG * dt).max(0.0);
+        }
+        // Off the walls: whichever way is blocked turns back.
+        let step = f.vel * dt;
+        if let Some(m) = map {
+            if !is_walkable(f.ground + Vec2::new(step.x, 0.0), m) {
+                f.vel.x = -f.vel.x * WALL_BOUNCE;
+                thud = true;
+            }
+            if !is_walkable(f.ground + Vec2::new(0.0, step.y), m) {
+                f.vel.y = -f.vel.y * WALL_BOUNCE;
+                thud = true;
+            }
+            let next = f.ground + f.vel * dt;
+            if is_walkable(next, m) {
+                f.ground = next;
+            }
+        } else {
+            f.ground += step;
+        }
+        if thud && f.vel.length() + f.vz.abs() > 80.0 {
+            commands.spawn((
+                AudioPlayer::new(assets.load("sfx/thwack.ogg")),
+                PlaybackSettings::DESPAWN.with_volume(bevy::audio::Volume::Linear(0.25)),
+            ));
+        }
+        tf.translation.x = f.ground.x;
+        tf.translation.y = f.ground.y + f.height;
+        // The shadow stays on the floor below.
+        let below = tf.rotation.inverse() * Vec3::new(0.0, -f.height, 0.0);
+        for child in children.into_iter().flatten() {
+            if let Ok(mut s) = shadows.get_mut(*child) {
+                s.translation.x = below.x;
+                s.translation.y = below.y;
+            }
+        }
+        if f.height == 0.0 && f.vz == 0.0 && f.vel.length() < 4.0 {
+            commands.entity(e).remove::<Flung>();
+        }
+    }
+}
+
 /// Draws each pile's plates above its bottom one.
 fn stack_piles(
     mut commands: Commands,
@@ -379,7 +507,7 @@ fn stack_piles(
         for i in 1..pile.count.min(PILE_SHOWN) {
             commands.spawn((
                 pile_sprite(&assets),
-                Transform::from_xyz(0.0, i as f32 * PILE_STEP, i as f32 * 0.01),
+                Transform::from_xyz(0.0, i as f32 * PILE_STEP, i as f32 * crate::depth::OVER * 0.1),
                 // Picking the upper plates picks up the pile.
                 Pickable::default(),
                 PileLayer,
@@ -501,7 +629,7 @@ fn starve(
         }
         info!("{} starved", pet.name);
         let at = tf.translation.truncate();
-        spawn_remains(&mut commands, parent.parent(), &assets, room, at, pet.look);
+        spawn_remains(&mut commands, parent.parent(), &assets, room, at, pet.look, new_remains_id());
         spill_hoard(&mut commands, &coin_art, &mut rng, parent.parent(), room, at, pet.hoard);
         burst(&mut commands, &coin_art, global.translation().truncate() + Vec2::new(0.0, 12.0), 0.8);
         tower.respawns.push(Respawn { left: RESPAWN_TIME, pet: pet.clone(), tint: tint.0 });
@@ -510,26 +638,6 @@ fn starve(
         }
         commands.entity(e).despawn();
     }
-}
-
-/// Shards are swept up one click at a time, with the hand or the trash can.
-fn sweep_shard(
-    press: On<PointerPress>,
-    mut commands: Commands,
-    tool: Res<Tool>,
-    assets: Res<AssetServer>,
-    coin_art: Res<CoinArt>,
-    shards: Query<&GlobalTransform, With<Shard>>,
-) {
-    if press.button != PointerButton::Primary || !matches!(tool.0, Item::Hand | Item::Trash) {
-        return;
-    }
-    let Ok(global) = shards.get(press.entity) else {
-        return;
-    };
-    burst(&mut commands, &coin_art, global.translation().truncate(), 0.3);
-    commands.entity(press.entity).despawn();
-    commands.spawn((AudioPlayer::new(assets.load("sfx/take.ogg")), PlaybackSettings::DESPAWN));
 }
 
 #[cfg(test)]

@@ -24,6 +24,8 @@
 //! Enemy kinds come in one by one ([`EnemyKind::introduced`]) and the weakest
 //! stop turning up higher up ([`EnemyKind::retired`]); see [`roster`].
 
+use crate::depth::{OVER, ShadowCaster, YSort};
+use crate::fx::{self, FxArt};
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
@@ -524,6 +526,7 @@ struct PetShot {
     blast: f32,
     /// Enemies it's been through already.
     hit: Vec<Entity>,
+    style: ShotStyle,
 }
 
 /// On a floor's room once its enemies have been spawned.
@@ -626,6 +629,14 @@ pub struct TowerEntrance;
 #[derive(Component)]
 struct EntranceLock;
 
+/// A pet on its way to the tower door, to go in once it gets there.
+#[derive(Component)]
+pub struct HeadingIn;
+
+/// How close to the door's foot a pet must get to go in (the tower's base
+/// can keep it a little off to one side).
+const AT_ENTRANCE: f32 = 24.0;
+
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TowerSet;
 
@@ -637,7 +648,7 @@ impl Plugin for TowerPlugin {
             .add_systems(Startup, load_art)
             .add_systems(
                 FixedUpdate,
-                (track_occupant, spawn_frontier, pet_fight, fly_pet_shots, enemy_ai, fly_shots, settle_fights, climb, respawn)
+                (walk_in, track_occupant, spawn_frontier, pet_fight, fly_pet_shots, enemy_ai, fly_shots, settle_fights, climb, respawn)
                     .chain()
                     .in_set(TowerSet),
             )
@@ -800,6 +811,8 @@ fn spawn_enemy(commands: &mut Commands, art: &EnemyArt, room: Entity, room_id: R
         Sprite::from_image(art.frame(kind, 0)),
         enemy_anchor(kind, lift),
         Transform::from_translation(at.extend(0.9)),
+        YSort::default(),
+        ShadowCaster { width: (kind.size().x * 0.75) as u32 },
         Pickable::IGNORE,
         enemy,
         room_id,
@@ -836,6 +849,7 @@ fn pet_fight(
     mut pets: Query<(&Transform, &RoomId, &ChildOf, &mut VirtualPet, &mut NavigationDestination, Option<&mut Wielding>)>,
     mut enemies: Query<(Entity, &Transform, &RoomId, &mut Enemy), Without<VirtualPet>>,
     plates: Query<(&Transform, &RoomId, &Plate), Without<VirtualPet>>,
+    fx_art: Res<FxArt>,
 ) {
     let dt = time.delta_secs();
     tower.attack_cd = (tower.attack_cd - dt).max(0.0);
@@ -917,10 +931,21 @@ fn pet_fight(
         let damage = pet.attack() * r.mult * (1.0 + gear.perk(Perk::RangedDamage)) * crit;
         pet.energy = (pet.energy - ATTACK_ENERGY * cooldown / ATTACK_COOLDOWN * thrift).max(0.0);
         let dir = Vec2::from_angle(rng.range(-r.spread, r.spread)).rotate(facing);
-        let shot = PetShot { dir, speed: r.speed, damage, left: r.range / r.speed, pierce: r.pierce, blast: r.blast, hit: Vec::new() };
+        let shot = PetShot {
+            dir,
+            speed: r.speed,
+            damage,
+            left: r.range / r.speed,
+            pierce: r.pierce,
+            blast: r.blast,
+            hit: Vec::new(),
+            style: r.style,
+        };
         commands.spawn((
             Transform::from_translation((pos + dir * 6.0).extend(1.2)),
             Visibility::default(),
+            YSort { bias: OVER },
+            ShadowCaster { width: 5 },
             shot,
             *room,
             ChildOf(parent.parent()),
@@ -950,6 +975,14 @@ fn pet_fight(
     let cooldown = melee.cooldown / quick;
     tower.attack_cd = cooldown;
     let damage = pet.attack() * melee.mult * (1.0 + gear.perk(Perk::MeleeDamage)) * crit;
+    // The swing, over the ground it covers.
+    let covers = match melee.style {
+        MeleeStyle::Cleave => kind.pet_reach() + melee.reach + 4.0,
+        MeleeStyle::Pierce => reach + PIERCE_LENGTH,
+        MeleeStyle::Slam => SLAM_RADIUS,
+        MeleeStyle::Single => reach,
+    };
+    fx::swing(&mut commands, &fx_art, parent.parent(), melee.style, pos, at, covers);
     for (entity, tf, r, mut enemy) in &mut enemies {
         if r != room || enemy.hp <= 0.0 {
             continue;
@@ -972,6 +1005,8 @@ fn pet_fight(
         }
         enemy.hp -= damage;
         enemy.flash = if crit > 1.0 { 0.25 } else { 0.12 };
+        let spark = if crit > 1.0 { Color::srgb(1.0, 0.9, 0.4) } else { Color::WHITE };
+        fx::burst_bits(&mut commands, &fx_art, parent.parent(), tf.translation.truncate() + Vec2::new(0.0, 14.0), 14.0, spark, 4, 70.0);
         if melee.style == MeleeStyle::Slam {
             enemy.stun = SLAM_STUN;
             enemy.knock = d.normalize_or(facing) * SLAM_KNOCK;
@@ -1001,11 +1036,13 @@ fn fly_pet_shots(
     rooms: Res<Rooms>,
     room_q: Query<&Room>,
     images: Res<Assets<Image>>,
-    mut shots: Query<(Entity, &mut Transform, &GlobalTransform, &RoomId, &mut PetShot)>,
+    mut shots: Query<(Entity, &mut Transform, &GlobalTransform, &RoomId, &ChildOf, &mut PetShot)>,
     mut enemies: Query<(Entity, &Transform, &RoomId, &mut Enemy), Without<PetShot>>,
+    fx_art: Res<FxArt>,
 ) {
     let dt = time.delta_secs();
-    for (entity, mut tf, global, room_id, mut shot) in &mut shots {
+    for (entity, mut tf, global, room_id, parent, mut shot) in &mut shots {
+        let room = parent.parent();
         shot.left -= dt;
         let pos = tf.translation.truncate() + shot.dir * shot.speed * dt;
         tf.translation.x = pos.x;
@@ -1035,6 +1072,7 @@ fn fly_pet_shots(
                 }
             }
             burst(&mut commands, &coin_art, world + Vec2::new(0.0, PET_SHOT_LIFT), 1.2);
+            fx::explode(&mut commands, &fx_art, room, pos, PET_SHOT_LIFT, shot.blast);
             play(&mut commands, &assets, "sfx/crush.ogg", 0.45);
             commands.entity(entity).despawn();
             continue;
@@ -1045,6 +1083,7 @@ fn fly_pet_shots(
             enemy.hp -= shot.damage;
             enemy.flash = 0.12;
             shot.hit.push(e);
+            fx::shot_hit(&mut commands, &fx_art, room, shot.style, pos, PET_SHOT_LIFT);
             if shot.pierce == 0 {
                 commands.entity(entity).despawn();
                 continue;
@@ -1052,6 +1091,10 @@ fn fly_pet_shots(
             shot.pierce -= 1;
         }
         if spent {
+            // Fell short, or hit the wall.
+            if off_floor {
+                fx::shot_hit(&mut commands, &fx_art, room, shot.style, pos, PET_SHOT_LIFT);
+            }
             commands.entity(entity).despawn();
         }
     }
@@ -1157,6 +1200,8 @@ fn enemy_ai(
                         Sprite::from_image(art.shot.clone()),
                         Anchor(Vec2::new(0.0, -0.5 - SHOT_LIFT / 7.0)),
                         Transform::from_translation((pos + toward * 4.0).extend(1.2)),
+                        YSort { bias: OVER },
+                        ShadowCaster { width: 5 },
                         Pickable::IGNORE,
                         shot,
                         pet_room,
@@ -1245,11 +1290,12 @@ fn fly_shots(
     room_q: Query<&Room>,
     images: Res<Assets<Image>>,
     mut pets: Query<(&Transform, &RoomId, &mut VirtualPet), Without<Shot>>,
-    mut shots: Query<(Entity, &mut Transform, &RoomId, &mut Shot)>,
+    mut shots: Query<(Entity, &mut Transform, &RoomId, &ChildOf, &mut Shot)>,
+    fx_art: Res<FxArt>,
 ) {
     let dt = time.delta_secs();
     let mut pet = tower.occupant.and_then(|e| pets.get_mut(e).ok());
-    for (entity, mut tf, room_id, mut shot) in &mut shots {
+    for (entity, mut tf, room_id, parent, mut shot) in &mut shots {
         shot.left -= dt;
         let next = tf.translation.truncate() + shot.dir * SHOT_SPEED * dt;
         tf.translation.x = next.x;
@@ -1260,6 +1306,8 @@ fn fly_shots(
         {
             pet.health = (pet.health - pet.gear.mitigate(shot.damage)).max(0.0);
             tower.hurt = HURT_TIME;
+            // It bursts into bits of itself.
+            fx::orb_pop(&mut commands, &fx_art, parent.parent(), next, SHOT_LIFT);
             commands.entity(entity).despawn();
             continue;
         }
@@ -1269,6 +1317,7 @@ fn fly_shots(
             !is_walkable(next, m) && !is_walkable(next + Vec2::new(0.0, 4.0), m) && !is_walkable(next - Vec2::new(0.0, 4.0), m)
         });
         if shot.left <= 0.0 || off_floor {
+            fx::orb_pop(&mut commands, &fx_art, parent.parent(), next, SHOT_LIFT);
             commands.entity(entity).despawn();
         }
     }
@@ -1352,7 +1401,8 @@ fn settle_fights(
     if let Some((hall, r)) = reset.room(ROOM_HALL2) {
         let near = tower_door_anchor() + Vec2::new(34.0, -26.0);
         let spot = images.get(&r.collision).and_then(|m| crate::nearest_walkable(near, m)).unwrap_or(near);
-        crate::habits::spawn_remains(&mut reset.commands, hall, &assets, ROOM_HALL2, spot, pet.look);
+        let id = crate::habits::new_remains_id();
+        crate::habits::spawn_remains(&mut reset.commands, hall, &assets, ROOM_HALL2, spot, pet.look, id);
         crate::habits::spill_hoard(&mut reset.commands, &coin_art, &mut coin_rng, hall, ROOM_HALL2, spot, pet.hoard);
     }
     tower.respawns.push(Respawn { left: RESPAWN_TIME, pet: pet.clone(), tint: tint.0 });
@@ -1536,12 +1586,16 @@ fn entrance_notes(
     entrances: Query<Entity, With<TowerEntrance>>,
     mut locks: Query<&mut Visibility, With<EntranceLock>>,
     pets: Query<(&VirtualPet, &RoomId)>,
+    heading: Query<(), With<HeadingIn>>,
 ) {
     let inside = tower.occupant.and_then(|e| pets.get(e).ok());
     let note = match (inside, controller.selected_entity.and_then(|e| pets.get(e).ok())) {
         (Some((pet, room)), _) => {
             let floor = floor_of(*room).unwrap_or(1);
             (format!("Locked · {} is on floor {floor} · click to watch", pet.name), false)
+        }
+        (None, Some((pet, _))) if heading.contains(controller.selected_entity.unwrap()) => {
+            (format!("{} is on the way in", pet.name), true)
         }
         (None, Some((pet, _))) => (format!("Click to send {} in", pet.name), true),
         (None, None) => ("Select a pet, then click to send it in".to_string(), false),
@@ -1557,66 +1611,105 @@ fn entrance_notes(
     }
 }
 
-/// Clicking the tower door sends the selected pet in, or, while a pet's
-/// inside, goes to watch it.
+/// Where a pet stands to go in at the tower door, in the West Hall.
+fn entrance_spot(map: Option<&Image>) -> Vec2 {
+    let foot = tower_door_anchor() - Vec2::new(0.0, 14.0);
+    map.and_then(|m| crate::nearest_walkable(foot, m)).unwrap_or(foot)
+}
+
+/// Clicking the tower door sends the selected pet over to it, to go in, or,
+/// while a pet's inside, goes to watch it.
 fn entrance_clicked(
     press: On<PointerPress>,
+    mut commands: Commands,
+    assets: Res<AssetServer>,
+    tower: Res<Tower>,
+    controller: Res<RtsController>,
+    entrances: Query<(), With<TowerEntrance>>,
+    mut pets: Query<(&RoomId, &VirtualPet, &mut NavigationDestination)>,
+    mut cam: Query<&mut CameraController>,
+    mut ways: crate::travel::Ways,
+) {
+    if press.button != PointerButton::Primary || !entrances.contains(press.entity) {
+        return;
+    }
+    if let Some(occupant) = tower.occupant {
+        // Watch the fight.
+        if let Some((room, center)) =
+            pets.get(occupant).ok().and_then(|(id, ..)| ways.room(*id).map(|r| (*id, r.center)))
+        {
+            focus_room(&mut ways.rooms, &mut cam, room, center);
+        }
+        play(&mut commands, &assets, "sfx/menu_select.ogg", 0.5);
+        return;
+    }
+    let Some((pet_entity, (&pet_room, pet, mut nav))) =
+        controller.selected_entity.and_then(|e| pets.get_mut(e).ok().map(|p| (e, p)))
+    else {
+        play(&mut commands, &assets, "sfx/denied.ogg", 0.6);
+        return;
+    };
+    let spot = entrance_spot(ways.map(ROOM_HALL2));
+    if !ways.send(&mut commands, pet_entity, &mut nav, pet_room, ROOM_HALL2, spot, |_| false) {
+        play(&mut commands, &assets, "sfx/denied.ogg", 0.6);
+        return;
+    }
+    info!("{} heads for the tower", pet.name);
+    commands.entity(pet_entity).insert(HeadingIn);
+    play(&mut commands, &assets, "sfx/menu_select.ogg", 0.5);
+}
+
+/// A pet that's reached the tower door goes in, if nobody else has meanwhile;
+/// one that's given up on the way (or been sent elsewhere) doesn't.
+fn walk_in(
     mut commands: Commands,
     assets: Res<AssetServer>,
     coin_art: Res<CoinArt>,
     art: Res<EnemyArt>,
     tower: Res<Tower>,
-    controller: Res<RtsController>,
-    entrances: Query<&GlobalTransform, With<TowerEntrance>>,
-    pets: Query<(&RoomId, &VirtualPet)>,
-    pet_tf: Query<&Transform, With<VirtualPet>>,
     mut rooms: ResMut<Rooms>,
     room_q: Query<&Room>,
+    images: Res<Assets<Image>>,
     mut cam: Query<&mut CameraController>,
     mut unlocked: ResMut<UnlockedRooms>,
+    heading: Query<(Entity, &Transform, &RoomId, &NavigationDestination, Has<crate::travel::Travel>, &VirtualPet), With<HeadingIn>>,
 ) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
-    let Ok(door_tf) = entrances.get(press.entity) else {
+    let room = |id: RoomId| rooms.by_id.get(&id).and_then(|e| room_q.get(*e).ok().map(|r| (*e, r)));
+    let Some((floor1, floor1_center)) = room(floor_room(1)).map(|(e, r)| (e, r.center)) else {
         return;
     };
-    let floor1 = rooms.by_id.get(&floor_room(1)).and_then(|e| room_q.get(*e).ok().map(|r| (*e, r.center)));
-    let Some((floor1, floor1_center)) = floor1 else {
+    let Some(hall) = room(ROOM_HALL2).map(|(_, r)| (r.center, images.get(&r.collision))) else {
         return;
     };
-    if let Some(occupant) = tower.occupant {
-        // Watch the fight.
-        if let Some((room, center)) = pets
-            .get(occupant)
-            .ok()
-            .and_then(|(id, _)| rooms.by_id.get(id).and_then(|e| room_q.get(*e).ok()).map(|r| (*id, r.center)))
-        {
-            focus_room(&mut rooms, &mut cam, room, center);
+    let spot = entrance_spot(hall.1);
+    let mut entered = tower.occupant.is_some();
+    for (pet_entity, tf, &here, nav, travelling, pet) in &heading {
+        let pos = tf.translation.truncate();
+        let there = here == ROOM_HALL2 && pos.distance(spot) <= AT_ENTRANCE;
+        if !there {
+            // Still on the way, or not going after all.
+            if nav.0.is_none() && !travelling {
+                commands.entity(pet_entity).remove::<HeadingIn>();
+            }
+            continue;
         }
-        play(&mut commands, &assets, "sfx/menu_select.ogg", 0.5);
-        return;
-    }
-    let Some((pet_entity, (pet_room, pet))) =
-        controller.selected_entity.and_then(|e| pets.get(e).ok().map(|p| (e, p)))
-    else {
-        play(&mut commands, &assets, "sfx/denied.ogg", 0.6);
-        return;
-    };
-    info!("{} enters the tower", pet.name);
-    // Wherever the pet was, it's gone from there in a flash.
-    if let Some(r) = rooms.by_id.get(pet_room).and_then(|e| room_q.get(*e).ok()) {
-        if let Ok(tf) = pet_tf.get(pet_entity) {
-            burst(&mut commands, &coin_art, r.center + tf.translation.truncate() + Vec2::new(0.0, 12.0), 0.8);
+        commands.entity(pet_entity).remove::<HeadingIn>();
+        if entered {
+            continue;
+        }
+        entered = true;
+        info!("{} enters the tower", pet.name);
+        burst(&mut commands, &coin_art, hall.0 + tower_door_anchor(), 1.0);
+        burst(&mut commands, &coin_art, floor1_center + entry_spot() + Vec2::new(0.0, 12.0), 1.0);
+        unlocked.0.insert(floor_room(1));
+        move_pet(&mut commands, pet_entity, floor1, floor_room(1), entry_spot());
+        popup(&mut commands, &art, floor1, entry_spot() + Vec2::new(0.0, 40.0), "Floor 1".into(), Color::WHITE);
+        play(&mut commands, &assets, "sfx/deploy.ogg", 0.6);
+        // Watching the door, the camera follows it in.
+        if rooms.current == ROOM_HALL2 {
+            focus_room(&mut rooms, &mut cam, floor_room(1), floor1_center + entry_spot() + Vec2::new(0.0, 30.0));
         }
     }
-    burst(&mut commands, &coin_art, door_tf.translation().truncate(), 1.0);
-    burst(&mut commands, &coin_art, floor1_center + entry_spot() + Vec2::new(0.0, 12.0), 1.0);
-    unlocked.0.insert(floor_room(1));
-    move_pet(&mut commands, pet_entity, floor1, floor_room(1), entry_spot());
-    popup(&mut commands, &art, floor1, entry_spot() + Vec2::new(0.0, 40.0), "Floor 1".into(), Color::WHITE);
-    play(&mut commands, &assets, "sfx/deploy.ogg", 0.6);
-    focus_room(&mut rooms, &mut cam, floor_room(1), floor1_center + entry_spot() + Vec2::new(0.0, 30.0));
 }
 
 /// The tower's curved base stands on the West Hall's floor: pets can't walk

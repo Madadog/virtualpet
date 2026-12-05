@@ -15,6 +15,7 @@ use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::gear::Gear;
+use crate::virtualpet::PetLook;
 
 /// Slots in the hotbar, and rows of the same in the bag behind it.
 pub const HOTBAR: usize = 8;
@@ -152,6 +153,12 @@ pub enum Item {
     Plate,
     /// The fish tank, fish and all.
     FishTank,
+    /// A piece of a smashed plate.
+    Shard,
+    /// What's left of a pet: whose, and which remains they are (pets
+    /// remember the remains they've seen, see [`crate::moods`]). Each takes a
+    /// slot of its own.
+    Remains(PetLook, u32),
     /// A weapon, armour or a hat for a pet to wear.
     Gear(Gear),
 }
@@ -165,6 +172,13 @@ impl Item {
             Item::Treadmill => Icon::new("ui/item_treadmill.png", Vec2::new(22.0, 16.0)),
             Item::Plate => Icon::new("obj/plate.png", Vec2::new(22.0, 14.0)),
             Item::FishTank => Icon::new("ui/item_fish_tank.png", Vec2::new(18.0, 20.0)),
+            Item::Shard => Icon::new("obj/plate_shard_0.png", Vec2::new(8.0, 5.0)),
+            Item::Remains(look, _) => match look {
+                PetLook::Girl => Icon::new("ui/remains_girl.png", Vec2::new(27.0, 12.0)),
+                PetLook::Bob => Icon::new("ui/remains_bob.png", Vec2::new(27.0, 12.0)),
+                PetLook::Scruffy => Icon::new("ui/remains_scruffy.png", Vec2::new(28.0, 14.0)),
+                PetLook::Retriever => Icon::new("ui/remains_retriever.png", Vec2::new(19.0, 14.0)),
+            },
             Item::Gear(g) => g.icon(),
         }
     }
@@ -177,6 +191,8 @@ impl Item {
             Item::Treadmill => "Treadmill".into(),
             Item::Plate => "Empty plate".into(),
             Item::FishTank => "Fish tank".into(),
+            Item::Shard => "Broken plate".into(),
+            Item::Remains(look, _) => format!("{}'s remains", crate::PET_NAMES[look.index()]),
             Item::Gear(g) => g.name(),
         }
     }
@@ -192,6 +208,11 @@ impl Item {
     /// tool kept for good.
     pub fn counted(self) -> bool {
         !matches!(self, Item::Hand | Item::Trash)
+    }
+
+    /// Whether more of it go on the same stack: remains don't.
+    pub fn stacks(self) -> bool {
+        self.counted() && !matches!(self, Item::Remains(..))
     }
 }
 
@@ -244,7 +265,7 @@ impl Inventory {
     /// else into the first empty slot. The slot it went to, or `None` (and
     /// nothing added) if there's no room.
     pub fn put(&mut self, item: Item, n: u32, at: Option<usize>) -> Option<usize> {
-        if item.counted()
+        if item.stacks()
             && let Some(i) = self.slots.iter().position(|s| s.is_some_and(|s| s.item == item))
         {
             self.slots[i].as_mut().unwrap().count += n;
@@ -253,6 +274,11 @@ impl Inventory {
         let i = at.filter(|&i| self.slots.get(i).is_some_and(Option::is_none)).or_else(|| self.slots.iter().position(Option::is_none))?;
         self.slots[i] = Some(Stack { item, count: n });
         Some(i)
+    }
+
+    /// Whether one more `item` would fit: onto its stack, or into a free slot.
+    pub fn has_room(&self, item: Item) -> bool {
+        (item.stacks() && self.count(item) > 0) || self.slots.iter().any(Option::is_none)
     }
 
     /// Takes one thing out of slot `i`, emptying it when it was the last.
@@ -294,7 +320,7 @@ impl Inventory {
             return;
         }
         match (self.slots[from], self.slots[to]) {
-            (Some(a), Some(b)) if a.item == b.item && a.item.counted() => {
+            (Some(a), Some(b)) if a.item == b.item && a.item.stacks() => {
                 self.slots[to] = Some(Stack { item: a.item, count: a.count + b.count });
                 self.slots[from] = None;
                 if self.selected == from {
@@ -363,14 +389,21 @@ struct PanelRow;
 pub struct Grip;
 /// The dragged slot's icon, following the cursor.
 #[derive(Component)]
-struct DragIcon;
+pub struct DragIcon;
 /// The held item's icon, following the cursor.
 #[derive(Component)]
 struct HeldIcon;
 
 /// A press on a slot, which becomes a drag once the cursor moves.
 #[derive(Resource, Default)]
-struct SlotDrag(Option<DragState>);
+pub struct SlotDrag(Option<DragState>);
+
+impl SlotDrag {
+    /// The slot being dragged, once the press has become a drag.
+    pub fn dragging(&self) -> Option<usize> {
+        self.0.filter(|d| d.dragging).map(|d| d.from)
+    }
+}
 
 #[derive(Clone, Copy)]
 struct DragState {
@@ -391,9 +424,16 @@ pub struct Lift {
 }
 
 /// Something from the world being dragged; over the inventory its icon is
-/// shown at the cursor, since the panel covers the world.
+/// shown at the cursor, since the panel covers the world, in red if it can't
+/// go in.
 #[derive(Resource, Default)]
-pub struct CarriedIcon(pub Option<Item>);
+pub struct CarriedIcon {
+    pub item: Option<Item>,
+    pub blocked: bool,
+}
+
+/// Red for a dragged thing over somewhere it can't go.
+pub const BLOCKED_TINT: Color = Color::srgba(1.0, 0.35, 0.3, 0.8);
 
 fn setup_inventory(mut commands: Commands, assets: Res<AssetServer>) {
     let font = TextFont {
@@ -727,7 +767,7 @@ fn draw_slots(
     }
     for (count, mut text) in &mut counts {
         let want = match inv.slots.get(count.0).copied().flatten() {
-            Some(s) if s.item.counted() => s.count.to_string(),
+            Some(s) if s.item.stacks() => s.count.to_string(),
             _ => String::new(),
         };
         if text.0 != want {
@@ -752,9 +792,13 @@ fn held_cursor(
         return;
     };
     let cursor = windows.single().ok().and_then(|w| w.cursor_position());
-    if let (Some(item), true, Some(c)) = (carried.0, lift.hovered, cursor) {
+    if let (Some(item), true, Some(c)) = (carried.item, lift.hovered, cursor) {
         let icon = item.icon();
         icon.apply(&mut image, &assets);
+        let tint = if carried.blocked { BLOCKED_TINT } else { Color::WHITE };
+        if image.color != tint {
+            image.color = tint;
+        }
         let size = icon.shown();
         node.width = Val::Px(size.x);
         node.height = Val::Px(size.y);
@@ -763,7 +807,10 @@ fn held_cursor(
         node.top = Val::Px(c.y - size.y / 2.0);
         return;
     }
-    let show = !tool.is_hand() && lift.amount == 0.0 && drag.0.is_none() && carried.0.is_none();
+    let show = !tool.is_hand() && lift.amount == 0.0 && drag.0.is_none() && carried.item.is_none();
+    if image.color != Color::WHITE {
+        image.color = Color::WHITE;
+    }
     let (Some(cursor), true) = (cursor, show) else {
         if node.display != Display::None {
             node.display = Display::None;

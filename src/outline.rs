@@ -35,7 +35,7 @@ pub const HOVERED: Color = Color::srgba(1.0, 0.82, 0.4, 0.75);
 /// Alpha at or below which a source pixel counts as empty.
 const ALPHA_CUTOFF: f32 = 0.1;
 /// The outline is drawn this far behind its sprite.
-const OUTLINE_Z: f32 = -0.05;
+const OUTLINE_Z: f32 = -crate::depth::OVER * 0.1;
 
 pub struct OutlinePlugin;
 

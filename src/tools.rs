@@ -2,11 +2,12 @@
 //!
 //! - **Hand** (or an empty slot): pick up and drag items, select pets, go
 //!   through doors.
-//! - **Food**, **plates**, **treadmills** and the **fish tank**: click the
-//!   floor of an open room to put one down there; each uses one from the
-//!   stack. Dragging one out of the inventory onto a floor does the same.
-//! - **Gear**: click a pet to put it on; what it replaces takes its place in
-//!   hand (see [`crate::equip`]).
+//! - **Anything else** (food, plates, treadmills, the fish tank, broken
+//!   plates, remains, gear): click the floor of an open room to put one down
+//!   there; each uses one from the stack. Dragging one out of the inventory
+//!   onto a floor does the same.
+//! - **Gear**, clicked on a pet, is put on instead; what it replaces takes its
+//!   place in hand (see [`crate::equip`]).
 //! - **Trash**: click a pet or an item to throw it away. Everything thrown
 //!   away lands in the Trash room ([`crate::ROOM_TRASH`]); throwing away
 //!   something that's already there gets rid of it for good.
@@ -17,15 +18,20 @@ use bevy::ecs::system::SystemParam;
 use bevy::picking::hover::HoverMap;
 use bevy::prelude::*;
 
-use crate::behavior::PLATE_FOOD;
+use bevy::sprite::Anchor;
+
+use crate::behavior::{PLATE_FOOD, Plate};
+use crate::depth::{ShadowCaster, YSort};
+use crate::gear::Gear;
+use crate::habits;
 use crate::gold::{CoinArt, CoinRng, burst};
-use crate::inventory::{Inventory, Item, SlotDropped, Tool};
+use crate::inventory::{BLOCKED_TINT, DragIcon, Inventory, Item, Lift, SlotDrag, SlotDropped, Tool};
 use crate::unlock::UnlockedRooms;
 use crate::room::{DimOverlay, Door, Room, RoomId, Rooms};
 use crate::rts::{NavigationDestination, RtsController, SelectionIndicator, deselect};
 use crate::shop::ShopSpot;
 use crate::virtualpet::VirtualPet;
-use crate::{CarriableKind, CarriedByCursor, ROOM_TRASH, is_walkable, spawn_item};
+use crate::{Carriable, CarriableKind, CarriedByCursor, ROOM_TRASH, is_walkable, spawn_item};
 
 /// Floor either side of a treadmill's spot, and the fish tank's, that must be
 /// clear too.
@@ -36,7 +42,10 @@ pub struct ToolPlugin;
 
 impl Plugin for ToolPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, (place_held, drop_from_inventory).after(crate::inventory::InventorySet))
+        app.add_systems(
+            Update,
+            (place_held, drop_from_inventory, tint_slot_drag).after(crate::inventory::InventorySet),
+        )
             .add_observer(trash_on_press);
     }
 }
@@ -49,29 +58,90 @@ fn pointer_busy(hover: &HoverMap, busy: &Query<(), Busy>) -> bool {
     hover.values().flat_map(|hits| hits.keys()).any(|e| busy.contains(*e))
 }
 
-/// What a thing from the inventory becomes when put down: its kind, the food
-/// on it, and the floor around its spot that must be clear too.
-pub fn placed(item: Item) -> Option<(CarriableKind, f32, &'static [Vec2])> {
+fn hovering<F: bevy::ecs::query::QueryFilter>(hover: &HoverMap, these: &Query<(), F>) -> bool {
+    hover.values().flat_map(|hits| hits.keys()).any(|e| these.contains(*e))
+}
+
+/// The floor around a thing's spot that must be clear for it to be put
+/// down there; `None` for tools, which can't be.
+pub fn footprint(item: Item) -> Option<&'static [Vec2]> {
     match item {
-        Item::Food => Some((CarriableKind::Plate, PLATE_FOOD, &[Vec2::ZERO])),
-        Item::Plate => Some((CarriableKind::Plate, 0.0, &[Vec2::ZERO])),
-        Item::Treadmill => Some((CarriableKind::Treadmill, 0.0, &TREADMILL_FOOTPRINT)),
-        Item::FishTank => Some((CarriableKind::FishTank, 0.0, &TANK_FOOTPRINT)),
-        Item::Hand | Item::Trash | Item::Gear(_) => None,
+        Item::Hand | Item::Trash => None,
+        Item::Treadmill => Some(&TREADMILL_FOOTPRINT),
+        Item::FishTank => Some(&TANK_FOOTPRINT),
+        Item::Remains(..) => Some(&REMAINS_FOOTPRINT),
+        Item::Food | Item::Plate | Item::Shard | Item::Gear(_) => Some(&[Vec2::ZERO]),
     }
 }
 
-/// What a thing in the world becomes in the inventory: a plate with any food
-/// left on it is food, an empty one (or a pile of them) plates. Shards and
-/// remains don't go in.
-pub fn stored(kind: CarriableKind, food: f32) -> Option<Item> {
-    match kind {
-        CarriableKind::Plate if food > 0.0 => Some(Item::Food),
-        CarriableKind::Plate | CarriableKind::PlatePile => Some(Item::Plate),
-        CarriableKind::Treadmill => Some(Item::Treadmill),
-        CarriableKind::FishTank => Some(Item::FishTank),
-        CarriableKind::Shard | CarriableKind::Remains => None,
+/// Floor either side of remains, which lie across it.
+const REMAINS_FOOTPRINT: [Vec2; 3] = [Vec2::ZERO, Vec2::new(-12.0, 0.0), Vec2::new(12.0, 0.0)];
+
+/// Puts one `item` down in room `room_id` (entity `room`) at `at`
+/// (room-local), as the thing it is in the world. Tools are left in hand.
+pub fn put_down(commands: &mut Commands, room: Entity, assets: &AssetServer, room_id: RoomId, item: Item, at: Vec2) {
+    match item {
+        Item::Hand | Item::Trash => {}
+        Item::Food => spawn_item(commands, room, assets, room_id, CarriableKind::Plate, at, PLATE_FOOD),
+        Item::Plate => spawn_item(commands, room, assets, room_id, CarriableKind::Plate, at, 0.0),
+        Item::Treadmill => spawn_item(commands, room, assets, room_id, CarriableKind::Treadmill, at, 0.0),
+        Item::FishTank => spawn_item(commands, room, assets, room_id, CarriableKind::FishTank, at, 0.0),
+        // Which piece it is goes by where it lands, for a mix.
+        Item::Shard => habits::spawn_shard(commands, room, assets, room_id, at, (at.x + at.y).abs() as u32),
+        Item::Remains(look, id) => habits::spawn_remains(commands, room, assets, room_id, at, look, id),
+        Item::Gear(gear) => spawn_gear(commands, room, assets, room_id, at, gear),
     }
+}
+
+/// The parts of a thing in the world that say what it is in the inventory.
+pub type Parts = (
+    &'static CarriableKind,
+    Option<&'static Plate>,
+    Option<&'static habits::PlatePile>,
+    Option<&'static habits::Remains>,
+    Option<&'static GearItem>,
+);
+
+/// What a thing in the world is in the inventory, and how many: a plate with
+/// any food left on it is food, an empty one plates, a pile all its plates.
+pub fn stored(
+    (kind, plate, pile, remains, gear): (&CarriableKind, Option<&Plate>, Option<&habits::PlatePile>, Option<&habits::Remains>, Option<&GearItem>),
+) -> Option<(Item, u32)> {
+    Some(match kind {
+        CarriableKind::Plate if plate.is_some_and(|p| p.food > 0.0) => (Item::Food, 1),
+        CarriableKind::Plate => (Item::Plate, 1),
+        CarriableKind::PlatePile => (Item::Plate, pile.map_or(1, |p| p.count)),
+        CarriableKind::Treadmill => (Item::Treadmill, 1),
+        CarriableKind::FishTank => (Item::FishTank, 1),
+        CarriableKind::Shard => (Item::Shard, 1),
+        CarriableKind::Remains => {
+            let r = remains?;
+            (Item::Remains(r.look, r.id), 1)
+        }
+        CarriableKind::Gear => (Item::Gear(gear?.0), 1),
+    })
+}
+
+/// A piece of gear lying on the floor.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct GearItem(pub Gear);
+
+/// Spawns `gear` lying on the floor at `at`.
+pub fn spawn_gear(commands: &mut Commands, room: Entity, assets: &AssetServer, room_id: RoomId, at: Vec2, gear: Gear) {
+    let icon = gear.icon();
+    commands.spawn((
+        Sprite { image: assets.load(icon.path), rect: icon.rect, ..default() },
+        Anchor::BOTTOM_CENTER,
+        Transform::from_translation(at.extend(0.5)),
+        YSort::default(),
+        ShadowCaster { width: (icon.size.x * 0.7) as u32 },
+        Carriable { weight: 1 },
+        Pickable::default(),
+        CarriableKind::Gear,
+        GearItem(gear),
+        room_id,
+        ChildOf(room),
+    ));
 }
 
 /// The open room (not a tower floor) whose floor is at `world`, with room
@@ -135,21 +205,27 @@ fn place_held(
     mouse: Res<ButtonInput<MouseButton>>,
     hover: Res<HoverMap>,
     busy: Query<(), Busy>,
+    pets: Query<(), With<VirtualPet>>,
     floors: Floors,
     assets: Res<AssetServer>,
     art: Res<CoinArt>,
 ) {
-    let Some((kind, food, footprint)) = placed(tool.0) else {
+    let Some(footprint) = footprint(tool.0) else {
         return;
     };
     if !mouse.just_pressed(MouseButton::Left) || pointer_busy(&hover, &busy) {
         return;
     }
+    // Gear clicked on a pet is put on (see `equip`).
+    if tool.0.gear().is_some() && hovering(&hover, &pets) {
+        return;
+    }
+    let item = tool.0;
     let Some((entity, id, local, world)) = floors.under_cursor(footprint).filter(|_| inv.use_held()) else {
         play(&mut commands, &assets, "sfx/blocked.ogg");
         return;
     };
-    spawn_item(&mut commands, entity, &assets, id, kind, local, food);
+    put_down(&mut commands, entity, &assets, id, item, local);
     burst(&mut commands, &art, world, 0.35);
     play(&mut commands, &assets, "sfx/menu_select.ogg");
 }
@@ -160,6 +236,9 @@ fn drop_from_inventory(
     mut commands: Commands,
     mut dropped: MessageReader<SlotDropped>,
     mut inv: ResMut<Inventory>,
+    hover: Res<HoverMap>,
+    busy: Query<(), Busy>,
+    pets: Query<(), With<VirtualPet>>,
     floors: Floors,
     assets: Res<AssetServer>,
     art: Res<CoinArt>,
@@ -168,17 +247,50 @@ fn drop_from_inventory(
         let Some(item) = inv.slots.get(drop.slot).copied().flatten().map(|s| s.item) else {
             continue;
         };
-        let Some((kind, food, footprint)) = placed(item) else {
+        let Some(footprint) = footprint(item) else {
             continue;
         };
+        // Let go over the pet panel, or gear over a pet: that's `equip`'s.
+        if pointer_busy(&hover, &busy) || (item.gear().is_some() && hovering(&hover, &pets)) {
+            continue;
+        }
         let Some((entity, id, local, world)) = floors.under_cursor(footprint) else {
             play(&mut commands, &assets, "sfx/blocked.ogg");
             continue;
         };
         inv.take_one(drop.slot);
-        spawn_item(&mut commands, entity, &assets, id, kind, local, food);
+        put_down(&mut commands, entity, &assets, id, item, local);
         burst(&mut commands, &art, world, 0.35);
         play(&mut commands, &assets, "sfx/menu_select.ogg");
+    }
+}
+
+/// A slot dragged out of the inventory shows red over anywhere it can't be
+/// let go: off any open room's floor (or, for gear, off a pet too).
+fn tint_slot_drag(
+    drag: Res<SlotDrag>,
+    inv: Res<Inventory>,
+    lift: Res<Lift>,
+    hover: Res<HoverMap>,
+    busy: Query<(), Busy>,
+    pets: Query<(), With<VirtualPet>>,
+    floors: Floors,
+    mut icon: Query<&mut ImageNode, With<DragIcon>>,
+) {
+    let Ok(mut image) = icon.single_mut() else {
+        return;
+    };
+    let item = drag.dragging().and_then(|i| inv.slots.get(i).copied().flatten()).map(|s| s.item);
+    let ok = match item {
+        None => true,
+        // Over the bag it's moving slots; over other UI, it's the gear panel's.
+        Some(_) if lift.hovered || pointer_busy(&hover, &busy) => true,
+        Some(item) if item.gear().is_some() && hovering(&hover, &pets) => true,
+        Some(item) => footprint(item).and_then(|f| floors.under_cursor(f)).is_some(),
+    };
+    let tint = if ok { Color::WHITE } else { BLOCKED_TINT };
+    if image.color != tint {
+        image.color = tint;
     }
 }
 
@@ -196,11 +308,12 @@ fn trash_on_press(
     things: Query<
         (&RoomId, &Transform, &GlobalTransform),
         // Shards are swept up where they are (see `habits`).
-        (Or<(With<CarriableKind>, With<VirtualPet>)>, Without<CarriedByCursor>, Without<crate::habits::Shard>),
+        (Or<(With<CarriableKind>, With<VirtualPet>)>, Without<CarriedByCursor>),
     >,
     mut controller: ResMut<RtsController>,
     children: Query<&Children>,
     indicators: Query<(), With<SelectionIndicator>>,
+    mut unlocked: ResMut<UnlockedRooms>,
 ) {
     if press.button != PointerButton::Primary || tool.0 != Item::Trash {
         return;
@@ -225,10 +338,13 @@ fn trash_on_press(
         return;
     };
     let spot = trash_spot(room, images.get(&room.collision), &mut rng);
-    commands.entity(target).insert((
+    // The trash room shows up the first time something lands in it.
+    unlocked.0.insert(ROOM_TRASH);
+    commands.entity(target).remove::<habits::Flung>().insert((
         ChildOf(trash),
         ROOM_TRASH,
-        Transform::from_translation(spot.extend(tf.translation.z)),
+        // Remains stay lying down.
+        Transform { translation: spot.extend(tf.translation.z), ..*tf },
         // Pets stop whatever they were walking to.
         NavigationDestination(None),
     ));

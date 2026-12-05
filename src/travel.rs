@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use bevy::ecs::system::SystemParam;
 use bevy::picking::hover::HoverMap;
 use bevy::prelude::*;
 
@@ -127,16 +128,78 @@ fn handle_click(
     }
 }
 
+/// The rooms, their doors and maps: what a pet needs to find its way. (The
+/// rooms are writable, for systems that also move the camera.)
+#[derive(SystemParam)]
+pub struct Ways<'w, 's> {
+    pub rooms: ResMut<'w, Rooms>,
+    pub room_q: Query<'w, 's, &'static Room>,
+    pub images: Res<'w, Assets<Image>>,
+    pub world: Res<'w, WorldDefs>,
+    pub unlocked: Res<'w, UnlockedRooms>,
+}
+
+impl Ways<'_, '_> {
+    pub fn room(&self, id: RoomId) -> Option<&Room> {
+        self.rooms.by_id.get(&id).and_then(|e| self.room_q.get(*e).ok())
+    }
+
+    pub fn map(&self, id: RoomId) -> Option<&Image> {
+        self.room(id).and_then(|r| self.images.get(&r.collision))
+    }
+
+    /// Whether pets can walk there: anywhere open, but not into (or out of)
+    /// the tower, which is the entrance's business.
+    pub fn open(&self, id: RoomId) -> bool {
+        self.unlocked.contains(id) && floor_of(id).is_none()
+    }
+
+    /// Sends a pet in room `here` to `goal` (room-local) in `goal_room`: walks
+    /// it there in its own room, or sets it off door by door ([`Travel`]).
+    /// False, and nothing changed, if there's no way there.
+    pub fn send(
+        &self,
+        commands: &mut Commands,
+        pet: Entity,
+        nav: &mut NavigationDestination,
+        here: RoomId,
+        goal_room: RoomId,
+        goal: Vec2,
+        avoid: impl Fn(RoomId) -> bool,
+    ) -> bool {
+        if goal_room == here {
+            nav.0 = Some(goal);
+            commands.entity(pet).remove::<Travel>();
+            return true;
+        }
+        if floor_of(here).is_some() {
+            return false;
+        }
+        let open = |id: RoomId| self.open(id) && (id == goal_room || !avoid(id));
+        let Some(path) = route(&self.world.links, here, goal_room, open) else {
+            return false;
+        };
+        let legs: VecDeque<Leg> = path
+            .into_iter()
+            .map(|(from, fa, fw, to, ta, tw)| Leg {
+                from,
+                exit: door_spot(fa, fw, self.map(from)),
+                to,
+                arrive: door_spot(ta, tw, self.map(to)),
+            })
+            .collect();
+        nav.0 = legs.front().map(|l| l.exit);
+        commands.entity(pet).insert(Travel { legs, goal });
+        true
+    }
+}
+
 /// Sends the selected pet where the player right-clicked.
 fn send_pet(
     click: On<MoveClick>,
     mut commands: Commands,
     controller: Res<RtsController>,
-    rooms: Res<Rooms>,
-    room_q: Query<&Room>,
-    images: Res<Assets<Image>>,
-    world: Res<WorldDefs>,
-    unlocked: Res<UnlockedRooms>,
+    ways: Ways,
     doors: Query<(&Door, &RoomId)>,
     mut pets: Query<(&mut NavigationDestination, &RoomId), With<VirtualPet>>,
 ) {
@@ -146,11 +209,10 @@ fn send_pet(
     let Ok((mut nav, &here)) = pets.get_mut(selected) else {
         return;
     };
-    let room = |id: RoomId| rooms.by_id.get(&id).and_then(|e| room_q.get(*e).ok());
-    let map = |id: RoomId| room(id).and_then(|r| images.get(&r.collision));
-    // Pets can walk anywhere open, but not into (or out of) the tower: that
-    // is the entrance's business.
-    let open = |id: RoomId| unlocked.contains(id) && floor_of(id).is_none();
+    let (rooms, room_q, images, world) = (&ways.rooms, &ways.room_q, &ways.images, &ways.world);
+    let room = |id: RoomId| ways.room(id);
+    let map = |id: RoomId| ways.map(id);
+    let open = |id: RoomId| ways.open(id);
 
     // Where to: through the door clicked, or the open room under the cursor.
     let through = click.door.and_then(|d| doors.get(d).ok()).filter(|(door, _)| open(door.target));
@@ -195,28 +257,9 @@ fn send_pet(
         commands.entity(selected).remove::<Travel>();
         return;
     };
-    if goal_room == here {
-        nav.0 = Some(goal);
-        commands.entity(selected).remove::<Travel>();
-        return;
-    }
-    if floor_of(here).is_some() {
-        return;
-    }
-    let Some(path) = route(&world.links, here, goal_room, open) else {
-        return;
-    };
-    let legs: VecDeque<Leg> = path
-        .into_iter()
-        .map(|(from, fa, fw, to, ta, tw)| Leg {
-            from,
-            exit: door_spot(fa, fw, map(from)),
-            to,
-            arrive: door_spot(ta, tw, map(to)),
-        })
-        .collect();
-    nav.0 = legs.front().map(|l| l.exit);
-    commands.entity(selected).insert(Travel { legs, goal });
+    let _ = rooms;
+    ways.send(&mut commands, selected, &mut nav, here, goal_room, goal, |_| false);
+    commands.entity(selected).remove::<crate::tower::HeadingIn>();
 }
 
 /// Walks travelling pets through each door on their way.

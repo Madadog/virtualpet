@@ -1,10 +1,16 @@
 //! Stat cards: a little panel above a pet's head with its name, level and its
-//! health, energy, happiness and XP bars. One follows the pet under the cursor, another
-//! the selected pet while it's in the focused room.
+//! health, energy, happiness and XP bars. Each pet has one. It shows while
+//! the pet's under the cursor or selected (in the focused room), while any
+//! of its health, energy or happiness is run right down, and for a few
+//! seconds after something happens to it ([`raise`]): a meal, a level, a
+//! change of mood (see [`crate::moods`]).
+
+use std::collections::HashMap;
 
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 
+use crate::behavior::PetActivity;
 use crate::room::{RoomId, Rooms};
 use crate::rts::RtsController;
 use crate::virtualpet::{STAT_MAX, VirtualPet, xp_to_next};
@@ -12,6 +18,10 @@ use crate::virtualpet::{STAT_MAX, VirtualPet, xp_to_next};
 const CARD_BG: Color = Color::srgba(0.16, 0.12, 0.08, 0.88);
 const CARD_BORDER: Color = Color::srgb(0.55, 0.42, 0.2);
 const CARD_BORDER_SELECTED: Color = Color::srgb(1.0, 0.86, 0.3);
+/// The border of a card raised because a stat has run out.
+const CARD_BORDER_ALERT: Color = Color::srgb(0.9, 0.3, 0.25);
+/// How long a raised card stays up, in seconds.
+const RAISE_SECS: f32 = 3.0;
 const NAME: Color = Color::srgb(1.0, 0.86, 0.3);
 const TEXT: Color = Color::srgb(0.93, 0.9, 0.85);
 const BAR_BG: Color = Color::srgba(0.0, 0.0, 0.0, 0.45);
@@ -24,7 +34,8 @@ pub struct PetCardPlugin;
 
 impl Plugin for PetCardPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, setup_cards).add_systems(PostUpdate, update_cards);
+        app.add_systems(Update, (add_cards, raise_on_news))
+            .add_systems(PostUpdate, (count_down, update_cards).chain());
     }
 }
 
@@ -77,11 +88,19 @@ impl Stat {
     }
 }
 
-/// Which pet a card follows.
+/// The card of `pet`.
 #[derive(Component, Clone, Copy, PartialEq, Eq)]
-enum PetCard {
-    Hovered,
-    Selected,
+struct PetCard {
+    pet: Entity,
+}
+
+/// A pet whose card is up for another this many seconds.
+#[derive(Component, Clone, Copy)]
+struct Raised(f32);
+
+/// Puts `pet`'s card up for a few seconds.
+pub fn raise(commands: &mut Commands, pet: Entity) {
+    commands.entity(pet).try_insert(Raised(RAISE_SECS));
 }
 
 #[derive(Component)]
@@ -91,13 +110,14 @@ struct StatFill(Stat);
 #[derive(Component)]
 struct StatValue(Stat);
 
-fn setup_cards(mut commands: Commands, assets: Res<AssetServer>) {
+/// Makes a card for each new pet.
+fn add_cards(mut commands: Commands, assets: Res<AssetServer>, pets: Query<Entity, Added<VirtualPet>>) {
     let font = TextFont {
         font: assets.load("fonts/unifont-16.0.03.otf").into(),
         font_size: FontSize::Px(16.0),
         ..default()
     };
-    for card in [PetCard::Selected, PetCard::Hovered] {
+    for pet in &pets {
         let root = commands
             .spawn((
                 Node {
@@ -111,11 +131,10 @@ fn setup_cards(mut commands: Commands, assets: Res<AssetServer>) {
                     ..default()
                 },
                 BackgroundColor(CARD_BG),
-                BorderColor::all(if card == PetCard::Selected { CARD_BORDER_SELECTED } else { CARD_BORDER }),
-                // The card under the cursor goes on top.
-                GlobalZIndex(if card == PetCard::Hovered { 11 } else { 10 }),
+                BorderColor::all(CARD_BORDER),
+                GlobalZIndex(10),
                 Pickable::IGNORE,
-                card,
+                PetCard { pet },
             ))
             .id();
         commands.spawn((Text::default(), font.clone(), TextColor(NAME), Pickable::IGNORE, CardName, ChildOf(root)));
@@ -157,46 +176,94 @@ fn setup_cards(mut commands: Commands, assets: Res<AssetServer>) {
     }
 }
 
-/// Picks each card's pet, fills in its stats and keeps it above the pet's head.
+/// Raised cards come down when their time's up.
+fn count_down(mut commands: Commands, time: Res<Time>, mut raised: Query<(Entity, &mut Raised)>) {
+    for (entity, mut raised) in &mut raised {
+        raised.0 -= time.delta_secs();
+        if raised.0 <= 0.0 {
+            commands.entity(entity).remove::<Raised>();
+        }
+    }
+}
+
+/// Raises a pet's card when it sits down to a meal or goes up a level.
+fn raise_on_news(
+    mut commands: Commands,
+    pets: Query<(Entity, &VirtualPet, &PetActivity)>,
+    mut last: Local<HashMap<Entity, (u32, PetActivity)>>,
+) {
+    last.retain(|e, _| pets.contains(*e));
+    for (entity, pet, &activity) in &pets {
+        let now = (pet.level, activity);
+        if let Some((level, was)) = last.insert(entity, now) {
+            if pet.level > level || (activity == PetActivity::Eating && was != PetActivity::Eating) {
+                raise(&mut commands, entity);
+            }
+        }
+    }
+}
+
+/// Whether any of `pet`'s health, energy or happiness has run out.
+fn run_out(pet: &VirtualPet) -> bool {
+    pet.health <= 0.0 || pet.energy <= 0.0 || pet.happiness <= 0.0
+}
+
+/// Shows the cards that should be up, fills in their stats and keeps each
+/// above its pet's head.
 fn update_cards(
+    mut commands: Commands,
     controller: Res<RtsController>,
     rooms: Res<Rooms>,
     camera: Query<(&Camera, &GlobalTransform)>,
     images: Res<Assets<Image>>,
-    pets: Query<(Entity, &VirtualPet, &RoomId, &GlobalTransform, &Sprite, Option<&Hovered>)>,
-    mut cards: Query<(Entity, &PetCard, &mut Node, &ComputedNode)>,
+    pets: Query<(&VirtualPet, &RoomId, &GlobalTransform, &Sprite, Option<&Hovered>, Has<Raised>)>,
+    mut cards: Query<(Entity, &PetCard, &mut Node, &ComputedNode, &mut BorderColor, &mut GlobalZIndex)>,
     children: Query<&Children>,
     mut names: Query<&mut Text, (With<CardName>, Without<StatValue>)>,
     mut fills: Query<(&StatFill, &mut Node), Without<PetCard>>,
     mut values: Query<(&StatValue, &mut Text), Without<CardName>>,
 ) {
-    let selected = controller
-        .selected_entity
-        .and_then(|e| pets.get(e).ok())
-        .filter(|(_, _, room, ..)| **room == rooms.current)
-        .map(|(e, ..)| e);
-    let hovered = pets.iter().find(|(.., h)| h.is_some_and(|h| h.0)).map(|(e, ..)| e);
     let Ok((cam, cam_tf)) = camera.single() else {
         return;
     };
-    for (card_entity, card, mut node, computed) in &mut cards {
-        let target = match card {
-            PetCard::Selected => selected,
-            // The selected pet already has its card.
-            PetCard::Hovered => hovered.filter(|h| Some(*h) != selected),
+    for (card_entity, card, mut node, computed, mut border, mut z) in &mut cards {
+        let Ok((pet, room, tf, sprite, hovered, raised)) = pets.get(card.pet) else {
+            // Its pet's gone.
+            commands.entity(card_entity).despawn();
+            continue;
         };
-        let Some((_, pet, _, tf, sprite, _)) = target.and_then(|e| pets.get(e).ok()) else {
+        let hovered = hovered.is_some_and(|h| h.0);
+        let selected = controller.selected_entity == Some(card.pet) && *room == rooms.current;
+        let alert = run_out(pet);
+        if !(hovered || selected || raised || alert) {
             if node.display != Display::None {
                 node.display = Display::None;
             }
             continue;
+        }
+        let want = if selected {
+            CARD_BORDER_SELECTED
+        } else if alert {
+            CARD_BORDER_ALERT
+        } else {
+            CARD_BORDER
         };
+        if border.top != want {
+            *border = BorderColor::all(want);
+        }
+        // The card under the cursor goes on top, then the selected one.
+        let layer = GlobalZIndex(if hovered { 12 } else if selected { 11 } else { 10 });
+        if *z != layer {
+            *z = layer;
+        }
         // Pets stand on their feet (bottom-centre anchor); the card sits over
         // the top of the sprite.
         let height = images.get(&sprite.image).map_or(32.0, |i| i.height() as f32);
         let head = tf.translation() + Vec3::new(0.0, height * tf.scale().y, 0.0);
         let Ok(at) = cam.world_to_viewport(cam_tf, head) else {
-            node.display = Display::None;
+            if node.display != Display::None {
+                node.display = Display::None;
+            }
             continue;
         };
         let size = computed.size() * computed.inverse_scale_factor();

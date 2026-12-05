@@ -39,9 +39,9 @@ const TIP_BORDER: Color = Color::srgb(0.55, 0.42, 0.2);
 const TIP_TEXT: Color = Color::srgb(0.93, 0.9, 0.85);
 
 /// Draw order on a pet: armour over it, the hat over that, the weapon on top.
-const ARMOUR_Z: f32 = 0.01;
-const HAT_Z: f32 = 0.02;
-const WEAPON_Z: f32 = 0.03;
+const ARMOUR_Z: f32 = crate::depth::OVER * 0.2;
+const HAT_Z: f32 = crate::depth::OVER * 0.4;
+const WEAPON_Z: f32 = crate::depth::OVER * 0.6;
 
 pub struct EquipPlugin;
 
@@ -593,9 +593,11 @@ fn pose_gear(
 ) {
     for (pet, sprite, animator, room, wielding, children) in &pets {
         let anim = animator.animation_index as usize;
-        let frame = (anim * 2 + animator.animations.get(anim).map_or(0, |a| a.frame_index)).min(3);
+        // Sitting is the first idle frame's head, lower down.
+        let sitting = animator.animation_index as usize == crate::animation::AnimationIndex::Sitting as usize;
+        let frame = if sitting { 0 } else { (anim * 2 + animator.animations.get(anim).map_or(0, |a| a.frame_index)).min(3) };
         let look = look_index(pet.look);
-        let points = ANCHORS[look][frame];
+        let points = ANCHORS[look][frame].map(|p| if sitting { p + SIT_SHIFT } else { p });
         let flip = sprite.flip_x;
         let m = if flip { -1.0 } else { 1.0 };
         let mirror = |v: Vec2| Vec2::new(v.x * m, v.y);
@@ -655,6 +657,11 @@ fn pose_gear(
         }
     }
 }
+
+/// Where a sitting pet's head is from where it is standing: Tama sitting
+/// (`obj/bob_sit.png`) is 39px tall to her standing 54, her head a pixel
+/// further right.
+const SIT_SHIFT: Vec2 = Vec2::new(1.0, -15.0);
 
 fn play(commands: &mut Commands, assets: &AssetServer, sound: &'static str) {
     commands.spawn((AudioPlayer::new(assets.load(sound)), PlaybackSettings::DESPAWN));

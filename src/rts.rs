@@ -61,8 +61,9 @@ pub fn add_indicators(
                     image: assets.load("ui/indicator.png"),
                     ..Default::default()
                 },
-                // Sit just behind the character so the ring frames its feet.
+                // On the floor, the ring framing its feet.
                 Transform::from_xyz(0.0, 0.0, -0.1),
+                crate::depth::FloorDecal,
                 SelectionIndicator,
             ))
             .id();

@@ -194,15 +194,18 @@ fn play(commands: &mut Commands, assets: &AssetServer, sound: &'static str) {
     commands.spawn((AudioPlayer::new(assets.load(sound)), PlaybackSettings::DESPAWN));
 }
 
-/// Shows padlocks on the doors into locked rooms, and hides locked rooms
-/// (with everything in them).
+/// Shows padlocks on the doors into locked rooms that are for sale (rooms
+/// that open some other way, like the tower's floors and the trash, don't
+/// show one), and hides locked rooms (with everything in them).
 fn sync_locks(
     unlocked: Res<UnlockedRooms>,
+    world: Option<Res<WorldDefs>>,
     mut padlocks: Query<(&Padlock, &mut Visibility), Without<Room>>,
     mut rooms: Query<(&RoomId, &mut Visibility), With<Room>>,
 ) {
     for (padlock, mut vis) in &mut padlocks {
-        let want = if unlocked.contains(padlock.room) { Visibility::Hidden } else { Visibility::Inherited };
+        let earned = world.as_ref().and_then(|w| w.get(padlock.room)).is_some_and(|d| d.earned);
+        let want = if unlocked.contains(padlock.room) || earned { Visibility::Hidden } else { Visibility::Inherited };
         vis.set_if_neq(want);
     }
     for (id, mut vis) in &mut rooms {
@@ -269,8 +272,11 @@ fn status_line(
     if let Some(with) = with {
         return (format!("Locked · opens with the {}", with.name), TIP_NO);
     }
-    if def.earned {
+    if def.earned && crate::tower::floor_of(def.id).is_some() {
         return ("Locked · clear the floor below to open".to_string(), TIP_NO);
+    }
+    if def.earned {
+        return ("Locked · opens once something's thrown away".to_string(), TIP_NO);
     }
     let price = def.price;
     let short = (price as f32 - gold).ceil().max(0.0) as u32;

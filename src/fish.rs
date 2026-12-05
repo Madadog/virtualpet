@@ -22,8 +22,8 @@ const WAG_IDLE: f32 = 0.45;
 /// Seconds between swims.
 const REST: (f32, f32) = (0.4, 2.2);
 /// Layers within the tank: fish over the water, plants over the fish.
-pub const FISH_Z: f32 = 0.01;
-pub const FRONT_Z: f32 = 0.02;
+pub const FISH_Z: f32 = crate::depth::OVER * 0.3;
+pub const FRONT_Z: f32 = crate::depth::OVER * 0.6;
 
 pub struct FishPlugin;
 

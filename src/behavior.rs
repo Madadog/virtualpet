@@ -61,6 +61,8 @@ pub struct Treadmill {
     pub pending: f32,
     /// Whether a pet ran on it this frame (drives the belt animation).
     pub in_use: bool,
+    /// Who's running on it: there's only room for one at a time.
+    pub runner: Option<Entity>,
 }
 
 /// The belt animation frames of a treadmill, cycled while it is in use.
@@ -109,11 +111,13 @@ const FULL: f32 = 0.02;
 pub fn pet_behavior(
     time: Res<Time>,
     mut pets: Query<(
+        Entity,
         &mut Transform,
         &RoomId,
         &mut VirtualPet,
         &mut PetActivity,
         Option<&NavigationDestination>,
+        Has<crate::moods::Sulking>,
     )>,
     mut plates: Query<
         (&Transform, &RoomId, &mut Plate),
@@ -128,30 +132,43 @@ pub fn pet_behavior(
     for (_, _, mut treadmill) in &mut treadmills {
         treadmill.in_use = false;
     }
-    for (mut pet_tf, pet_room, mut pet, mut activity, nav) in &mut pets {
+    for (entity, mut pet_tf, pet_room, mut pet, mut activity, nav, sulking) in &mut pets {
         let was_eating = *activity == PetActivity::Eating;
-        *activity = decide(dt, &mut pet_tf, pet_room, &mut pet, nav, was_eating, &mut plates, &mut treadmills);
+        *activity = decide(dt, entity, &mut pet_tf, pet_room, &mut pet, nav, was_eating, sulking, &mut plates, &mut treadmills);
         pet.tick(dt, *activity == PetActivity::Running);
+    }
+    // A treadmill nobody ran on this frame is free again.
+    for (_, _, mut treadmill) in &mut treadmills {
+        if !treadmill.in_use && treadmill.runner.is_some() {
+            treadmill.runner = None;
+        }
     }
 }
 
 fn decide(
     dt: f32,
+    me: Entity,
     pet_tf: &mut Transform,
     pet_room: &RoomId,
     pet: &mut VirtualPet,
     nav: Option<&NavigationDestination>,
     was_eating: bool,
+    // A sulking pet won't run (though it'll eat what's in front of it).
+    sulking: bool,
     plates: &mut Query<(&Transform, &RoomId, &mut Plate), (Without<CarriedByCursor>, Without<VirtualPet>)>,
     treadmills: &mut Query<(&Transform, &RoomId, &mut Treadmill), (Without<CarriedByCursor>, Without<VirtualPet>)>,
 ) -> PetActivity {
     let pos = pet_tf.translation.truncate();
 
     // On a treadmill? Run in place for gold (and don't also eat).
-    if pet.can_run() {
+    if pet.can_run() && !sulking {
         let nearest = treadmills
             .iter_mut()
-            .filter(|(tf, room, _)| *room == pet_room && pos.distance(tf.translation.truncate()) <= RUN_RANGE)
+            .filter(|(tf, room, t)| {
+                *room == pet_room
+                    && pos.distance(tf.translation.truncate()) <= RUN_RANGE
+                    && t.runner.is_none_or(|r| r == me)
+            })
             .min_by(|(a, _, _), (b, _, _)| {
                 let da = pos.distance_squared(a.translation.truncate());
                 let db = pos.distance_squared(b.translation.truncate());
@@ -161,6 +178,7 @@ fn decide(
             // A brimmed hat earns more.
             treadmill.pending += GOLD_PER_SEC * dt * (1.0 + pet.gear.perk(Perk::Gold));
             treadmill.in_use = true;
+            treadmill.runner = Some(me);
             // Hop onto the belt, unless walking somewhere (e.g. off it).
             if nav.is_none_or(|n| n.0.is_none()) {
                 let spot = tf.translation.truncate();
@@ -423,11 +441,7 @@ mod tests {
             .world_mut()
             .spawn((Transform::from_xyz(0.0, 0.0, 0.0), RoomId(0), pet(9.0), PetActivity::default()))
             .id();
-        let carried = || CarriedByCursor {
-            ground_z: 0.4,
-            origin: Vec2::ZERO,
-            grab_offset: Vec2::ZERO,
-        };
+        let carried = || CarriedByCursor::new(0.4, Vec2::ZERO, Vec2::ZERO);
         // Both are being dragged right past the pet.
         app.world_mut()
             .spawn((Transform::from_xyz(3.0, 0.0, 0.0), RoomId(0), Treadmill::default(), carried()));
@@ -530,6 +544,24 @@ mod tests {
         assert!(ever_ate, "pet never reached the plate to eat");
         assert!(app.world().get::<VirtualPet>(pet_e).unwrap().energy > 10.0, "pet stayed hungry");
         assert!(app.world().get::<Plate>(plate_e).unwrap().food < 8.0, "plate not eaten");
+    }
+
+    #[test]
+    fn a_treadmill_has_room_for_one_runner() {
+        let mut app = test_app();
+        let a = app.world_mut().spawn((Transform::from_xyz(0.0, 0.0, 0.0), RoomId(0), pet(5.0), PetActivity::default())).id();
+        let b = app.world_mut().spawn((Transform::from_xyz(2.0, 0.0, 0.0), RoomId(0), pet(5.0), PetActivity::default())).id();
+        let mill = app.world_mut().spawn((Transform::from_xyz(5.0, 0.0, 0.0), RoomId(0), Treadmill::default())).id();
+        app.add_systems(Update, pet_behavior);
+        for _ in 0..3 {
+            app.update();
+        }
+        let running = [a, b].map(|p| *app.world().get::<PetActivity>(p).unwrap() == PetActivity::Running);
+        assert_eq!(running.iter().filter(|r| **r).count(), 1, "{running:?}");
+        let runner = app.world().get::<Treadmill>(mill).unwrap().runner;
+        assert!(runner == Some(a) || runner == Some(b));
+        // Only one runner's worth of gold.
+        assert!(app.world().get::<Treadmill>(mill).unwrap().pending <= GOLD_PER_SEC * 3.0 + 1e-3);
     }
 
     #[test]

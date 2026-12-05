@@ -73,6 +73,8 @@ pub enum Action {
     WaitReady,
     /// Block for N frames.
     Wait(u32),
+    /// Block until a pet's in the tower (at most 30 s).
+    WaitInTower,
     /// Capture a screenshot to `/tmp/vp/<name>.png`.
     Shot(&'static str),
     /// Focus a room directly, centred.
@@ -125,6 +127,10 @@ pub enum Action {
     GiveItem(Item),
     /// Put gear straight on the named pet.
     Wear(&'static str, Gear),
+    /// Take the named pet's gear off a slot (into thin air).
+    TakeOff(&'static str, GearSlot),
+    /// Put the named pet straight into a room, at a room-local spot.
+    PutPet(&'static str, RoomId, Vec2),
     /// Put the mouse cursor on a slot of the gear panel.
     CursorToEquipSlot(GearSlot),
     /// Press the left mouse button.
@@ -176,7 +182,7 @@ fn run_scenario(
     mut windows: Query<(Entity, &mut Window)>,
     camera: Query<(&Camera, &GlobalTransform)>,
     items: Query<(&CarriableKind, &RoomId, &GlobalTransform)>,
-    mut pets: Query<(&mut VirtualPet, &GlobalTransform)>,
+    mut pets: Query<(Entity, &mut VirtualPet, &GlobalTransform)>,
     slots: Query<(&Slot, &UiGlobalTransform, &ComputedNode)>,
     grip: Query<(&UiGlobalTransform, &ComputedNode), With<Grip>>,
     spots: Query<(&ShopSpot, &GlobalTransform)>,
@@ -191,6 +197,10 @@ fn run_scenario(
         Action::Wait(frames) => {
             runner.wait += 1;
             runner.wait >= frames
+        }
+        Action::WaitInTower => {
+            runner.wait += 1;
+            world.tower.as_ref().is_some_and(|t| t.occupant.is_some()) || runner.wait > 1800
         }
         Action::Shot(name) => {
             if runner.wait == 0 {
@@ -223,8 +233,8 @@ fn run_scenario(
             true
         }
         Action::PetLevel(name, level) => {
-            match pets.iter_mut().find(|(p, _)| p.name == name) {
-                Some((mut p, _)) => {
+            match pets.iter_mut().find(|(_, p, _)| p.name == name) {
+                Some((_, mut p, _)) => {
                     p.level = level;
                     p.health = p.max_health();
                     p.energy = p.max_energy();
@@ -234,8 +244,8 @@ fn run_scenario(
             true
         }
         Action::PetHealth(name, health) => {
-            match pets.iter_mut().find(|(p, _)| p.name == name) {
-                Some((mut p, _)) => {
+            match pets.iter_mut().find(|(_, p, _)| p.name == name) {
+                Some((_, mut p, _)) => {
                     p.health = health;
                     // Dead means dead: no healing it back up on a full stomach.
                     if health <= 0.0 {
@@ -306,8 +316,8 @@ fn run_scenario(
             true
         }
         Action::CursorToPet(name, offset) => {
-            match pets.iter().find(|(p, _)| p.name == name) {
-                Some((_, tf)) => move_cursor(tf.translation().truncate() + offset, &mut windows, &camera, &mut input),
+            match pets.iter().find(|(_, p, _)| p.name == name) {
+                Some((_, _, tf)) => move_cursor(tf.translation().truncate() + offset, &mut windows, &camera, &mut input),
                 None => warn!("scenario: no pet {name}"),
             }
             true
@@ -347,11 +357,35 @@ fn run_scenario(
             true
         }
         Action::Wear(name, gear) => {
-            match pets.iter_mut().find(|(p, _)| p.name == name) {
-                Some((mut p, _)) => {
+            match pets.iter_mut().find(|(_, p, _)| p.name == name) {
+                Some((_, mut p, _)) => {
                     p.gear.equip(gear);
                 }
                 None => warn!("scenario: no pet {name}"),
+            }
+            true
+        }
+        Action::TakeOff(name, slot) => {
+            match pets.iter_mut().find(|(_, p, _)| p.name == name) {
+                Some((_, mut p, _)) => {
+                    p.gear.set(slot, None);
+                }
+                None => warn!("scenario: no pet {name}"),
+            }
+            true
+        }
+        Action::PutPet(name, room, at) => {
+            match (pets.iter().find(|(_, p, _)| p.name == name), rooms.by_id.get(&room)) {
+                (Some((pet, ..)), Some(&room_entity)) => {
+                    commands.entity(pet).insert((
+                        ChildOf(room_entity),
+                        room,
+                        Transform::from_translation(at.extend(1.0)),
+                        crate::rts::NavigationDestination(None),
+                    ));
+                    commands.entity(pet).remove::<crate::travel::Travel>();
+                }
+                _ => warn!("scenario: can't put {name} in {room:?}"),
             }
             true
         }
@@ -427,6 +461,7 @@ struct ScenarioWorld<'w, 's> {
     defs: Res<'w, WorldDefs>,
     coin_art: Res<'w, crate::gold::CoinArt>,
     coin_rng: ResMut<'w, crate::gold::CoinRng>,
+    tower: Option<Res<'w, crate::tower::Tower>>,
 }
 
 /// Where synthetic mouse input is written: the typed messages and the

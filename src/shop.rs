@@ -65,7 +65,7 @@ pub fn price(item: Item) -> u32 {
             GearSlot::Ranged => 60,
             GearSlot::Armour => 80,
         },
-        Item::Hand | Item::Trash => 0,
+        Item::Hand | Item::Trash | Item::Shard | Item::Remains(..) => 0,
     }
 }
 

@@ -53,7 +53,7 @@ const RUN_MIN_HEALTH: f32 = 20.0;
 
 /// What a pet looks like. New pets take the looks in [`PetLook::SEQUENCE`]
 /// order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum PetLook {
     /// Shoulder-length brown hair, yellow jumper.
     #[default]
@@ -72,6 +72,20 @@ impl PetLook {
     /// The look of the `n`th pet (0-based), repeating the sequence.
     pub fn nth(n: usize) -> Self {
         Self::SEQUENCE[n % Self::SEQUENCE.len()]
+    }
+
+    /// Its place in [`PetLook::SEQUENCE`] (and so the starting pet's name).
+    pub fn index(self) -> usize {
+        Self::SEQUENCE.iter().position(|l| *l == self).unwrap_or(0)
+    }
+
+    /// How wide its shadow is.
+    pub fn shadow_width(self) -> u32 {
+        match self {
+            PetLook::Retriever => 28,
+            PetLook::Scruffy => 17,
+            PetLook::Girl | PetLook::Bob => 15,
+        }
     }
 
     /// Sprite frames: `obj/<prefix>_{idle1,idle2,walk1,walk2}.png`.
@@ -106,6 +120,12 @@ pub struct VirtualPet {
     /// Gold it has picked up and is keeping (see [`crate::habits`]).
     #[serde(default)]
     pub hoard: f32,
+    /// The hat it's attached to, if it's the sort to be (see [`crate::moods`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beloved_hat: Option<crate::gear::Gear>,
+    /// Remains it has already seen (their ids), so each upsets it once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seen: Vec<u32>,
 }
 
 fn full() -> f32 {
@@ -134,6 +154,8 @@ impl VirtualPet {
             xp: 0,
             gear: Equipment::default(),
             hoard: 0.0,
+            beloved_hat: None,
+            seen: Vec::new(),
         }
     }
 

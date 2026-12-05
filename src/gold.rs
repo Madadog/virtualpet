@@ -52,9 +52,12 @@ const PULL_ACCEL: f32 = 900.0;
 const FLIGHT_SECS: f32 = 0.55;
 /// Seconds between trail sparkles of a flying coin.
 const TRAIL_EVERY: f32 = 0.03;
-/// Layers: loose coins sit just below pets; collected coins fly above
-/// everything in the world (including other rooms' dim overlays).
-const COIN_Z: f32 = 0.9;
+/// Layers: loose coins are drawn by where they are on the floor (see
+/// [`crate::depth`]); collected coins fly above everything in the world
+/// (including other rooms' dim overlays).
+fn coin_z(coin: &Coin) -> f32 {
+    crate::depth::sort_z(coin.ground.y)
+}
 const FLY_Z: f32 = 200.0;
 /// Colour of the collection flash.
 const FLASH: Color = Color::srgb(1.0, 0.78, 0.15);
@@ -315,7 +318,7 @@ pub fn spawn_coin(commands: &mut Commands, art: &CoinArt, room: Entity, room_id:
     let shadow_y = -coin.height - 3.5;
     let bundle = (
         Sprite::from_image(art.frames.first().cloned().unwrap_or_default()),
-        Transform::from_translation(coin.drawn().extend(COIN_Z)),
+        Transform::from_translation(coin.drawn().extend(coin_z(&coin))),
         coin,
         CoinSpin::default(),
         room_id,
@@ -323,6 +326,7 @@ pub fn spawn_coin(commands: &mut Commands, art: &CoinArt, room: Entity, room_id:
         children![(
             Sprite::from_image(art.shadow.clone()),
             Transform::from_xyz(0.0, shadow_y, -0.05),
+            crate::depth::FloorDecal,
             CoinShadow,
         )],
     );
@@ -521,7 +525,7 @@ fn place_coins(
         if matches!(coin.state, CoinState::Collected { .. }) {
             continue;
         }
-        tf.translation = coin.drawn().extend(COIN_Z);
+        tf.translation = coin.drawn().extend(coin_z(coin));
         for child in children.iter() {
             if let Ok((mut shadow_tf, mut vis)) = shadows.get_mut(child) {
                 shadow_tf.translation.y = -coin.height - 3.5;
@@ -808,7 +812,7 @@ mod tests {
             .spawn((
                 Transform::from_xyz(10.0, -20.0, 0.0),
                 RoomId(0),
-                Treadmill { pending: 2.0 * COIN_VALUE + 1.0, in_use: true },
+                Treadmill { pending: 2.0 * COIN_VALUE + 1.0, in_use: true, runner: None },
                 ChildOf(room),
             ))
             .id();
