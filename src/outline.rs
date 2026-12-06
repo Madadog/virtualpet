@@ -51,6 +51,12 @@ impl Plugin for OutlinePlugin {
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
 pub struct Outline(pub Color);
 
+/// A part of its parent drawn as a sprite of its own (a pile's upper
+/// plates): outlined whenever its parent is, its outline behind the whole of
+/// the parent, so the two make one silhouette.
+#[derive(Component)]
+pub struct OutlineWithParent;
+
 /// The child sprite that draws an [`Outline`].
 #[derive(Component)]
 pub struct OutlineSprite;
@@ -78,7 +84,19 @@ fn update_outlines(
         (Entity, Has<RtsSelected>, Has<CarriedByCursor>, Option<&Hovered>, Option<&Outline>),
         Or<(With<Selectable>, With<Carriable>)>,
     >,
+    parts: Query<(Entity, &ChildOf, Option<&Outline>), With<OutlineWithParent>>,
 ) {
+    // Parts follow their parent as it was last frame (its own change is
+    // only applied below).
+    for (entity, parent, current) in &parts {
+        let wanted = targets.get(parent.parent()).ok().and_then(|(.., o)| o.copied());
+        if wanted != current.copied() {
+            match wanted {
+                Some(o) => commands.entity(entity).try_insert(o),
+                None => commands.entity(entity).try_remove::<Outline>(),
+            };
+        }
+    }
     for (entity, selected, carried, hovered, current) in &targets {
         let wanted = if selected || carried {
             Some(SELECTED)
@@ -126,7 +144,7 @@ fn sync_outlines(
     mut commands: Commands,
     mut cache: ResMut<OutlineCache>,
     mut images: ResMut<Assets<Image>>,
-    outlined: Query<(Entity, &Outline, &Sprite, &Anchor, Option<&Children>)>,
+    outlined: Query<(Entity, &Outline, &Sprite, &Anchor, &Transform, Has<OutlineWithParent>, Option<&Children>)>,
     mut outline_sprites: Query<
         (&ChildOf, &mut Sprite, &mut Anchor, &mut Visibility),
         (With<OutlineSprite>, Without<Outline>),
@@ -137,7 +155,9 @@ fn sync_outlines(
             vis.set_if_neq(Visibility::Hidden);
         }
     }
-    for (entity, outline, sprite, anchor, kids) in &outlined {
+    for (entity, outline, sprite, anchor, tf, part, kids) in &outlined {
+        // A part's outline goes behind its parent, not just behind itself.
+        let z = if part { OUTLINE_Z - tf.translation.z } else { OUTLINE_Z };
         let id = sprite.image.id();
         let Some(source) = images.get(id) else {
             continue; // not loaded yet
@@ -189,7 +209,7 @@ fn sync_outlines(
                         ..default()
                     },
                     child_anchor,
-                    Transform::from_xyz(0.0, 0.0, OUTLINE_Z),
+                    Transform::from_xyz(0.0, 0.0, z),
                     OutlineSprite,
                     ChildOf(entity),
                 ));

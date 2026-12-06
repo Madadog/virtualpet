@@ -8,6 +8,10 @@
 //!
 //! Shadows ([`ShadowCaster`]) and other marks on the floor ([`FloorDecal`])
 //! are drawn on the floor, under everything standing on it.
+//!
+//! Bevy draws sprites in the order of their depth as it was when it last
+//! queued them, which is only when they're first seen or their look changes,
+//! not when they move ([`requeue_moved_sprites`] makes it look again).
 
 use std::collections::HashMap;
 
@@ -15,6 +19,7 @@ use bevy::asset::RenderAssetUsages;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::sprite::Anchor;
+use bevy::sprite_render::{MeshMaterial2d, SpriteMeshMaterial, check_entities_needing_specialization};
 use bevy::transform::TransformSystems;
 
 use crate::CarriedByCursor;
@@ -71,7 +76,12 @@ impl Plugin for DepthPlugin {
         // a shot that's gone as soon as it's fired doesn't get one.
         app.init_resource::<ShadowArt>().add_systems(
             PostUpdate,
-            (add_shadows, sort_depth, pin_decals).chain().before(TransformSystems::Propagate),
+            (
+                (add_shadows, sort_depth, pin_decals).chain().before(TransformSystems::Propagate),
+                requeue_moved_sprites
+                    .after(TransformSystems::Propagate)
+                    .before(check_entities_needing_specialization::<SpriteMeshMaterial>),
+            ),
         );
     }
 }
@@ -130,6 +140,32 @@ fn sort_depth(mut things: Query<(&mut Transform, &YSort), Without<CarriedByCurso
         let z = sort_z(tf.translation.y) + sort.bias;
         if tf.translation.z != z {
             tf.translation.z = z;
+        }
+    }
+}
+
+/// Has Bevy queue again any sprite whose depth changed since it was last
+/// queued, so it's drawn in its new place among the others.
+///
+/// Bevy works out a sprite's place in the draw order when it queues it to be
+/// drawn, and only queues a sprite again when it's first seen or its
+/// material changes (a new image, colour, flip...), not when it moves. A
+/// pet's animation changes its image every few frames, but its hat doesn't
+/// change at all: the hat kept the place it had when it was put on, and
+/// could end up drawn under the pet it's on. Marking the material changed is
+/// what makes Bevy queue it again.
+fn requeue_moved_sprites(
+    mut sprites: Query<(Entity, &GlobalTransform, &mut MeshMaterial2d<SpriteMeshMaterial>), Changed<GlobalTransform>>,
+    mut queued: Local<HashMap<Entity, f32>>,
+    mut removed: RemovedComponents<MeshMaterial2d<SpriteMeshMaterial>>,
+) {
+    for entity in removed.read() {
+        queued.remove(&entity);
+    }
+    for (entity, tf, mut material) in &mut sprites {
+        let z = tf.translation().z;
+        if queued.insert(entity, z).is_some_and(|was| was != z) {
+            material.set_changed();
         }
     }
 }

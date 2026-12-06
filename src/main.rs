@@ -27,6 +27,7 @@ use crate::virtualpet::{PetLook, VirtualPet};
 
 mod animation;
 mod automation;
+mod barrier;
 mod behavior;
 mod depth;
 mod equip;
@@ -39,6 +40,7 @@ mod feeder;
 mod layout;
 mod moods;
 mod outline;
+mod preview;
 mod room;
 mod roomgen;
 mod rts;
@@ -103,7 +105,7 @@ fn main() {
         shop::ShopPlugin,
         petcard::PetCardPlugin,
     ))
-    .add_plugins((tower::TowerPlugin, equip::EquipPlugin, travel::TravelPlugin, habits::HabitsPlugin, DepthPlugin, fx::FxPlugin, moods::MoodsPlugin, feeder::FeederPlugin))
+    .add_plugins((tower::TowerPlugin, equip::EquipPlugin, travel::TravelPlugin, habits::HabitsPlugin, DepthPlugin, fx::FxPlugin, moods::MoodsPlugin, feeder::FeederPlugin, preview::PreviewPlugin))
     .insert_resource(ClearColor(Color::srgb(0.9, 0.9, 0.9)))
     .insert_resource(Cursor {
         carrying: None,
@@ -291,6 +293,49 @@ fn scenario(name: &str) -> Vec<Action> {
             steps.push(Action::Exit);
             steps
         }
+        // A wall panel: bought, put down across the floor, and Pochi sent
+        // straight at it (she stops) and then past its end (she slides along
+        // it and round).
+        "wall" => vec![
+            Action::WaitReady,
+            Action::Wait(40),
+            Action::UnlockAll,
+            Action::GiveGold(600.0),
+            Action::Focus(ROOM_SHOP),
+            Action::Wait(40),
+            Action::CursorToShopSpot(3),
+            Action::Wait(4),
+            Action::Shot("w1_shop_wall"),
+            Action::Click,
+            Action::Wait(20),
+            Action::Focus(ROOM_HOME),
+            Action::Wait(40),
+            Action::SelectSlot(3),
+            Action::CursorTo(ROOM_HOME, Vec2::new(30.0, -60.0)),
+            Action::Wait(3),
+            Action::Shot("w2_preview"),
+            Action::Click,
+            Action::SelectSlot(0),
+            Action::PutPet("Pochi", ROOM_HOME, Vec2::new(30.0, -85.0)),
+            Action::Wait(2),
+            Action::CursorToPet("Pochi", Vec2::new(0.0, 20.0)),
+            Action::Wait(2),
+            Action::Click,
+            Action::Wait(2),
+            Action::CursorTo(ROOM_HOME, Vec2::new(30.0, -30.0)),
+            Action::Wait(2),
+            Action::RightClick,
+            Action::Wait(90),
+            Action::Shot("w3_stopped"),
+            Action::CursorTo(ROOM_HOME, Vec2::new(75.0, -35.0)),
+            Action::Wait(2),
+            Action::RightClick,
+            Action::Wait(20),
+            Action::Shot("w4_sliding"),
+            Action::Wait(70),
+            Action::Shot("w5_round"),
+            Action::Exit,
+        ],
         "feeder" => vec![
             Action::WaitReady,
             Action::Wait(40),
@@ -385,14 +430,13 @@ fn scenario(name: &str) -> Vec<Action> {
             ]
         }
         "fx" => {
-            // Fight effects: a sword's sweep and a dagger's stabs, caught
-            // close together.
+            // Fight effects: a dagger's jabs, caught close together.
             use gear::{Gear, GearKind as K};
             let mut steps = vec![
                 Action::WaitReady,
                 Action::Wait(40),
                 Action::UnlockAll,
-                Action::Wear("Pochi", Gear::new(K::Sword, 3)),
+                Action::Wear("Pochi", Gear::new(K::Dagger, 3)),
                 Action::Wear("Tama", Gear::new(K::Dagger, 3)),
                 Action::PetLevel("Pochi", 6),
                 Action::PetLevel("Tama", 6),
@@ -900,8 +944,13 @@ fn scenario(name: &str) -> Vec<Action> {
             Action::Focus(ROOM_HOME),
             Action::Wait(40),
             Action::SelectSlot(3),
+            // Where it'd go shows before the click, and in red off the floor.
+            Action::CursorTo(ROOM_HOME, Vec2::new(30.0, 40.0)),
+            Action::Wait(3),
+            Action::Shot("00_preview_blocked"),
             Action::CursorTo(ROOM_HOME, Vec2::new(-60.0, -60.0)),
-            Action::Wait(2),
+            Action::Wait(3),
+            Action::Shot("00_preview"),
             Action::Click,
             Action::CursorTo(ROOM_HOME, Vec2::new(80.0, -40.0)),
             Action::Wait(2),
@@ -913,6 +962,11 @@ fn scenario(name: &str) -> Vec<Action> {
             Action::Shot("02_pochi_tidying"),
             Action::Wait(240),
             Action::Shot("03_piled"),
+            // The whole pile lights up under the cursor.
+            Action::CursorToItem(CarriableKind::PlatePile, Vec2::new(0.0, 3.0)),
+            Action::Wait(4),
+            Action::Shot("03_pile_hover"),
+            Action::CursorToScreen(Vec2::new(620.0, 60.0)),
             // Mochi may have wandered off meanwhile.
             Action::PutPet("Mochi", ROOM_OUTSIDE, Vec2::new(30.0, -60.0)),
             Action::Focus(ROOM_OUTSIDE),
@@ -1137,6 +1191,8 @@ pub enum CarriableKind {
     FishTank,
     /// Serves pets food on demand (see [`feeder`]).
     Feeder,
+    /// Stops pets walking through (see [`barrier`]).
+    Wall,
     /// A stack of empty plates (see [`habits`]).
     PlatePile,
     /// A piece of a smashed plate.
@@ -1459,7 +1515,7 @@ pub(crate) fn spawn_character(
 const TREADMILL_FRAMES: usize = 3;
 /// Where the runner stands in the 64x52 treadmill art: the centre of pixel
 /// column 31, on the bottom edge of belt row 39 (12px up from the bottom).
-const TREADMILL_ANCHOR: Vec2 = Vec2::new(31.5 / 64.0 - 0.5, 12.0 / 52.0 - 0.5);
+pub(crate) const TREADMILL_ANCHOR: Vec2 = Vec2::new(31.5 / 64.0 - 0.5, 12.0 / 52.0 - 0.5);
 
 /// Spawns a carriable item as a child of `room` at a room-local position.
 /// `food` only matters for a plate.
@@ -1547,6 +1603,7 @@ pub(crate) fn spawn_item(
             tools::spawn_gear(commands, room, asset_server, room_id, local_pos, gear)
         }
         CarriableKind::Feeder => feeder::spawn_feeder(commands, room, asset_server, room_id, local_pos),
+        CarriableKind::Wall => barrier::spawn_wall(commands, room, asset_server, room_id, local_pos),
         CarriableKind::FishTank => {
             // Anchored at its base, so its position is where it stands on the
             // floor — that's the point checked when it is set down. A fish
@@ -1625,7 +1682,8 @@ pub(crate) fn sprite_movement(
     rooms: Res<Rooms>,
     room_q: Query<&room::Room>,
     images: Res<Assets<Image>>,
-    mut movers: Query<(&mut Transform, &mut NavigationDestination, &RoomId), Without<CarriedByCursor>>,
+    mut movers: Query<(&mut Transform, &mut NavigationDestination, &RoomId), (Without<CarriedByCursor>, Without<barrier::Barrier>)>,
+    walls: barrier::Walls,
 ) {
     for (mut transform, mut target, room_id) in &mut movers {
         let map = rooms
@@ -1634,7 +1692,8 @@ pub(crate) fn sprite_movement(
             .and_then(|e| room_q.get(*e).ok())
             .and_then(|r| images.get(&r.collision));
         // Anything standing inside a wall (an old save, a bad spawn) steps out
-        // to the nearest floor.
+        // to the nearest floor; anything a wall panel was put down on steps
+        // off it.
         if let Some(map) = map {
             let here = transform.translation.truncate();
             if !is_walkable(here, map) {
@@ -1643,6 +1702,16 @@ pub(crate) fn sprite_movement(
                     transform.translation.y = free.y;
                 }
             }
+        }
+        let here = transform.translation.truncate();
+        if barrier::blocked(&walls, *room_id, here) {
+            let off = barrier::step_off(&walls, *room_id, here);
+            let off = match map {
+                Some(map) if !is_walkable(off, map) => nearest_walkable(off, map).unwrap_or(off),
+                _ => off,
+            };
+            transform.translation.x = off.x;
+            transform.translation.y = off.y;
         }
         let Some(dest) = target.0 else {
             continue;
@@ -1654,20 +1723,14 @@ pub(crate) fn sprite_movement(
         }
         let next = current.move_towards(dest, 75. * time.delta_secs());
         // Movement happens in the room's local space; the room's collision map is
-        // centered on that origin too. Stay on walkable pixels: try the full
-        // step, then slide along a single axis, and stop only if both are
-        // blocked. While the map is still loading, movement is free.
-        let resolved = match map {
-            None => Some(next),
-            Some(map) if is_walkable(next, map) => Some(next),
-            Some(map) if is_walkable(Vec2::new(next.x, current.y), map) => {
-                Some(Vec2::new(next.x, current.y))
-            }
-            Some(map) if is_walkable(Vec2::new(current.x, next.y), map) => {
-                Some(Vec2::new(current.x, next.y))
-            }
-            Some(_) => None,
-        };
+        // centered on that origin too. Stay on walkable pixels, off wall
+        // panels: try the full step, then slide along a single axis, and stop
+        // only if both are blocked. While the map is still loading, movement
+        // is free (but for the panels).
+        let free = |p: Vec2| map.is_none_or(|m| is_walkable(p, m)) && !barrier::blocked(&walls, *room_id, p);
+        let resolved = [next, Vec2::new(next.x, current.y), Vec2::new(current.x, next.y)]
+            .into_iter()
+            .find(|p| free(*p));
         match resolved {
             Some(pos) => {
                 transform.translation.x = pos.x;

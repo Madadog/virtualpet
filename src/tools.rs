@@ -37,6 +37,8 @@ use crate::{Carriable, CarriableKind, CarriedByCursor, ROOM_TRASH, is_walkable, 
 /// clear too.
 const TREADMILL_FOOTPRINT: [Vec2; 3] = [Vec2::ZERO, Vec2::new(-24.0, 0.0), Vec2::new(24.0, 0.0)];
 const TANK_FOOTPRINT: [Vec2; 3] = [Vec2::ZERO, Vec2::new(-14.0, 0.0), Vec2::new(14.0, 0.0)];
+/// A wall panel stands across the floor, end to end.
+const WALL_FOOTPRINT: [Vec2; 3] = [Vec2::ZERO, Vec2::new(-20.0, 0.0), Vec2::new(20.0, 0.0)];
 /// A feeder, and the floor in front of it where it serves.
 const FEEDER_FOOTPRINT: [Vec2; 4] =
     [Vec2::ZERO, Vec2::new(-10.0, 0.0), Vec2::new(10.0, 0.0), crate::feeder::SERVE];
@@ -55,13 +57,13 @@ impl Plugin for ToolPlugin {
 
 /// Things under the cursor that take a click themselves: any UI, doors,
 /// dimmed rooms and the shop's spots.
-type Busy = Or<(With<ComputedNode>, With<Door>, With<DimOverlay>, With<ShopSpot>)>;
+pub(crate) type Busy = Or<(With<ComputedNode>, With<Door>, With<DimOverlay>, With<ShopSpot>)>;
 
-fn pointer_busy(hover: &HoverMap, busy: &Query<(), Busy>) -> bool {
+pub(crate) fn pointer_busy(hover: &HoverMap, busy: &Query<(), Busy>) -> bool {
     hover.values().flat_map(|hits| hits.keys()).any(|e| busy.contains(*e))
 }
 
-fn hovering<F: bevy::ecs::query::QueryFilter>(hover: &HoverMap, these: &Query<(), F>) -> bool {
+pub(crate) fn hovering<F: bevy::ecs::query::QueryFilter>(hover: &HoverMap, these: &Query<(), F>) -> bool {
     hover.values().flat_map(|hits| hits.keys()).any(|e| these.contains(*e))
 }
 
@@ -73,6 +75,7 @@ pub fn footprint(item: Item) -> Option<&'static [Vec2]> {
         Item::Treadmill => Some(&TREADMILL_FOOTPRINT),
         Item::FishTank => Some(&TANK_FOOTPRINT),
         Item::Feeder => Some(&FEEDER_FOOTPRINT),
+        Item::Wall => Some(&WALL_FOOTPRINT),
         Item::Remains(..) => Some(&REMAINS_FOOTPRINT),
         Item::Food | Item::Plate | Item::Shard | Item::Gear(_) => Some(&[Vec2::ZERO]),
     }
@@ -91,6 +94,7 @@ pub fn put_down(commands: &mut Commands, room: Entity, assets: &AssetServer, roo
         Item::Treadmill => spawn_item(commands, room, assets, room_id, CarriableKind::Treadmill, at, 0.0),
         Item::FishTank => spawn_item(commands, room, assets, room_id, CarriableKind::FishTank, at, 0.0),
         Item::Feeder => spawn_item(commands, room, assets, room_id, CarriableKind::Feeder, at, 0.0),
+        Item::Wall => spawn_item(commands, room, assets, room_id, CarriableKind::Wall, at, 0.0),
         // Which piece it is goes by where it lands, for a mix.
         Item::Shard => habits::spawn_shard(commands, room, assets, room_id, at, (at.x + at.y).abs() as u32),
         Item::Remains(look, id) => habits::spawn_remains(commands, room, assets, room_id, at, look, id),
@@ -119,6 +123,7 @@ pub fn stored(
         CarriableKind::Treadmill => (Item::Treadmill, 1),
         CarriableKind::FishTank => (Item::FishTank, 1),
         CarriableKind::Feeder => (Item::Feeder, 1),
+        CarriableKind::Wall => (Item::Wall, 1),
         CarriableKind::Shard => (Item::Shard, 1),
         CarriableKind::Remains => {
             let r = remains?;
@@ -183,7 +188,7 @@ fn cursor_world(windows: &Query<&Window>, camera: &Query<(&Camera, &GlobalTransf
 
 /// The rooms, their maps and which are open: where things can be put down.
 #[derive(SystemParam)]
-struct Floors<'w, 's> {
+pub(crate) struct Floors<'w, 's> {
     windows: Query<'w, 's, &'static Window>,
     camera: Query<'w, 's, (&'static Camera, &'static GlobalTransform)>,
     rooms: Res<'w, Rooms>,
@@ -195,10 +200,15 @@ struct Floors<'w, 's> {
 impl Floors<'_, '_> {
     /// Where under the cursor `footprint` fits: room entity, room id, the
     /// spot in the room and in the world.
-    fn under_cursor(&self, footprint: &[Vec2]) -> Option<(Entity, RoomId, Vec2, Vec2)> {
-        let world = cursor_world(&self.windows, &self.camera)?;
+    pub(crate) fn under_cursor(&self, footprint: &[Vec2]) -> Option<(Entity, RoomId, Vec2, Vec2)> {
+        let world = self.cursor()?;
         floor_at(world, footprint, &self.rooms, &self.room_q, &self.images, &self.unlocked)
-            .map(|(e, room, local)| (e, room.id, local, world))
+            .map(|(e, room, local)| (e, room.id, local, room.center + local))
+    }
+
+    /// The cursor's position in the world.
+    pub(crate) fn cursor(&self) -> Option<Vec2> {
+        cursor_world(&self.windows, &self.camera)
     }
 }
 

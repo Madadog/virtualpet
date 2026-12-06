@@ -1,8 +1,9 @@
 //! The automatic feeder: put one down and hungry pets help themselves.
 //!
 //! A pet that's hungry and has no food in its room heads for a feeder (in
-//! its own room, or the nearest one it can walk to), and once it's there
-//! the feeder serves it a plate: as much as it can eat, up to a full plate,
+//! its own room, or the nearest one it can walk to). Any pet next to a
+//! feeder with room for a bite, hungry or not, gets served a plate: as much
+//! as it can eat, up to a full plate,
 //! at the food's usual price, [`FOOD_PRICE`] gold a unit, paid from your
 //! gold. It refills an empty plate left in front of it, or puts out a fresh
 //! one, so the plates pile up, get tidied away or get smashed as ever (see
@@ -77,7 +78,7 @@ pub fn portion(appetite: f32, gold: f32) -> u32 {
     wanted.min(affordable)
 }
 
-/// Serves a hungry pet at a feeder a plate of food, if none's there already.
+/// Serves a pet next to a feeder a plate of food, if none's there already.
 #[allow(clippy::type_complexity)]
 fn serve(
     mut commands: Commands,
@@ -95,14 +96,13 @@ fn serve(
             continue;
         }
         let spot = tf.translation.truncate() + SERVE;
-        // Someone hungry waiting, and not already eating?
+        // Someone next to it with room for a bite, and not already eating?
         let Some(pet) = pets
             .iter()
             .filter(|(p, r, pet, activity)| {
                 *r == room
                     && p.translation.truncate().distance(spot) <= REACH
                     && **activity != PetActivity::Eating
-                    && pet.energy < SEEK_ENERGY
                     && pet.appetite() >= 1.0
             })
             .map(|(.., pet, _)| pet)

@@ -21,6 +21,9 @@ const SWING_LIFT: f32 = 18.0;
 const ARC_RADIUS: f32 = 15.0;
 const SLASH_TIME: f32 = 0.24;
 const THRUST_TIME: f32 = 0.2;
+/// A dagger's jab: quick, and a little flash where it goes in.
+const STAB_TIME: f32 = 0.16;
+const PUNCTURE_TIME: f32 = 0.2;
 const RING_TIME: f32 = 0.3;
 const BOOM_TIME: f32 = 0.4;
 /// Scorch marks fade over this long.
@@ -43,6 +46,8 @@ const SCORCH_SIZE: UVec2 = UVec2::new(56, 20);
 pub struct FxArt {
     arc: Handle<Image>,
     thrust: Handle<Image>,
+    stab: Handle<Image>,
+    puncture: Handle<Image>,
     ring: Handle<Image>,
     bit: Handle<Image>,
     boom: [Handle<Image>; 4],
@@ -62,6 +67,10 @@ enum FxKind {
     Slash { from: f32, sweep: f32, scale: f32 },
     /// A jab shooting out along `dir` from `at`.
     Thrust { at: Vec2, dir: Vec2, length: f32 },
+    /// A short blade darting along `dir` into `at` and pulling back out.
+    Stab { at: Vec2, dir: Vec2 },
+    /// A small star where a stab goes in, popping and fading.
+    Puncture,
     /// A shockwave spreading over the floor to `scale`.
     Ring { scale: f32 },
     /// An explosion's frames, from `scale` times their size.
@@ -133,6 +142,26 @@ fn make_art(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
         let a = 110.0 + 145.0 * along;
         [255, 255, 255, a as u8]
     });
+    // A dagger's jab: a short, narrow blade of light, its point to the right.
+    let stab = image(14, 3, |x, y| {
+        let along = x as f32 / 13.0;
+        let mid = y == 1;
+        if !mid && along > 0.8 {
+            return [0; 4];
+        }
+        let a = if mid { 120.0 + 135.0 * along } else { 60.0 + 100.0 * along };
+        [255, 255, 255, a as u8]
+    });
+    // Where it goes in: a little four-pointed star.
+    let puncture = image(9, 9, |x, y| {
+        let (dx, dy) = ((x as i32 - 4).abs(), (y as i32 - 4).abs());
+        let on = (dx == 0 && dy <= 4) || (dy == 0 && dx <= 4) || (dx == 1 && dy == 1);
+        if !on {
+            return [0; 4];
+        }
+        let a = if dx + dy <= 1 { 255 } else if dx.max(dy) <= 2 { 210 } else { 130 };
+        [255, 255, 255, a]
+    });
     // A ring seen lying on the floor.
     let ring = image(48, 20, |x, y| {
         let p = Vec2::new((x as f32 + 0.5 - 24.0) / 24.0, (y as f32 + 0.5 - 10.0) / 10.0);
@@ -181,6 +210,8 @@ fn make_art(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
     commands.insert_resource(FxArt {
         arc: images.add(arc),
         thrust: images.add(thrust),
+        stab: images.add(stab),
+        puncture: images.add(puncture),
         ring: images.add(ring),
         bit: images.add(bit),
         boom,
@@ -206,6 +237,18 @@ pub fn swing(commands: &mut Commands, art: &FxArt, room: Entity, style: MeleeSty
                 sweep: down * 1.0,
                 scale,
             }, SLASH_TIME);
+        }
+        MeleeStyle::Stab => {
+            // Straight in at the target, a hand's height up, and a flash.
+            let tip = at + lift * 0.8;
+            spawn(commands, room, art.stab.clone(), tip, angle, 1.0, FxKind::Stab { at: tip, dir: facing }, STAB_TIME);
+            commands.spawn((
+                Sprite::from_image(art.puncture.clone()),
+                Transform::from_translation(tip.extend(AIR_Z + 0.1)).with_scale(Vec3::splat(0.4)),
+                Pickable::IGNORE,
+                Fx { age: 0.0, life: PUNCTURE_TIME, kind: FxKind::Puncture },
+                ChildOf(room),
+            ));
         }
         MeleeStyle::Cleave => {
             let scale = (reach / ARC_RADIUS).clamp(0.8, 2.6);
@@ -238,7 +281,11 @@ pub fn swing(commands: &mut Commands, art: &FxArt, room: Entity, style: MeleeSty
 }
 
 fn spawn(commands: &mut Commands, room: Entity, image: Handle<Image>, at: Vec2, angle: f32, scale: f32, kind: FxKind, life: f32) {
-    let anchor = if matches!(kind, FxKind::Thrust { .. }) { Anchor::CENTER_LEFT } else { Anchor::CENTER };
+    let anchor = match kind {
+        FxKind::Thrust { .. } => Anchor::CENTER_LEFT,
+        FxKind::Stab { .. } => Anchor::CENTER_RIGHT,
+        _ => Anchor::CENTER,
+    };
     commands.spawn((
         Sprite::from_image(image),
         anchor,
@@ -326,7 +373,7 @@ fn animate_fx(
         f.age += dt;
         let t = (f.age / f.life).min(1.0);
         if t >= 1.0 {
-            commands.entity(e).despawn();
+            commands.entity(e).try_despawn();
             continue;
         }
         let ease = 1.0 - (1.0 - t) * (1.0 - t);
@@ -342,6 +389,18 @@ fn animate_fx(
                 tf.translation = (at + dir * (reach - 32.0).max(0.0)).extend(AIR_Z);
                 tf.scale = Vec3::new((reach / 32.0).clamp(0.3, 1.5), 1.0, 1.0);
                 sprite.color = Color::WHITE.with_alpha(1.0 - t);
+            }
+            FxKind::Stab { at, dir } => {
+                // In fast, its point just past the target, then back out.
+                let depth = if t < 0.4 { t / 0.4 } else { 1.0 - (t - 0.4) / 0.6 };
+                tf.translation = (at - dir * 12.0 + dir * 16.0 * depth).extend(AIR_Z);
+                sprite.color = Color::WHITE.with_alpha(1.0 - t * t);
+            }
+            FxKind::Puncture => {
+                // It pops a moment after the blade goes in.
+                let pop = ((t - 0.25) / 0.3).clamp(0.0, 1.0);
+                tf.scale = Vec3::splat(0.4 + 0.9 * pop);
+                sprite.color = Color::WHITE.with_alpha(if t < 0.25 { 0.0 } else { 1.0 - (t - 0.25) / 0.75 });
             }
             FxKind::Ring { scale } => {
                 tf.scale = Vec3::splat(scale * (0.2 + 0.8 * ease));
@@ -368,7 +427,7 @@ fn fly_bits(mut commands: Commands, time: Res<Time>, mut bits: Query<(Entity, &m
     for (e, mut bit, mut tf, mut sprite) in &mut bits {
         bit.age += dt;
         if bit.age >= bit.life {
-            commands.entity(e).despawn();
+            commands.entity(e).try_despawn();
             continue;
         }
         bit.vel.y -= BIT_GRAVITY * dt;

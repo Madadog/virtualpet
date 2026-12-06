@@ -47,7 +47,11 @@ impl Plugin for HabitsPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(
             FixedUpdate,
-            (plate_chores, hoard_coins).after(crate::behavior::seek_treadmill).before(crate::sprite_movement),
+            (
+                // Chores come before the treadmill: Pochi tidies up first.
+                plate_chores.after(crate::behavior::seek_food).before(crate::behavior::seek_treadmill),
+                hoard_coins.after(crate::behavior::seek_treadmill).before(crate::sprite_movement),
+            ),
         )
         .add_systems(Update, (fly_thrown, fly_flung, stack_piles, grey_remains, starve));
     }
@@ -296,7 +300,9 @@ fn plate_chores(
         let map = room_e.and_then(|e| room_q.get(e).ok()).and_then(|r| images.get(&r.collision));
         let Some(mut chore) = chore else {
             // Free: the nearest empty plate in the room nobody's seeing to.
-            if nav.0.is_some() || *activity != PetActivity::Idle {
+            // Pochi gets off the treadmill for it.
+            let free = *activity == PetActivity::Idle || (tidies(pet.look) && *activity == PetActivity::Running);
+            if nav.0.is_some() || !free {
                 continue;
             }
             let target = plates
@@ -511,6 +517,7 @@ fn stack_piles(
                 // Picking the upper plates picks up the pile.
                 Pickable::default(),
                 PileLayer,
+                crate::outline::OutlineWithParent,
                 ChildOf(e),
             ));
         }

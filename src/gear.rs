@@ -112,6 +112,8 @@ pub fn tier_factor(tier: u8) -> f32 {
 pub enum MeleeStyle {
     /// One enemy.
     Single,
+    /// One enemy, jabbed quickly: a dagger.
+    Stab,
     /// Every enemy in reach on the target's side.
     Cleave,
     /// The target and anything in a line behind it.
@@ -314,7 +316,7 @@ impl GearKind {
     pub fn melee(self) -> Option<Melee> {
         let m = |mult, cooldown, reach, style| Some(Melee { mult, cooldown, reach, style });
         match self {
-            GearKind::Dagger => m(0.75, 0.4, 0.0, MeleeStyle::Single),
+            GearKind::Dagger => m(0.75, 0.4, 0.0, MeleeStyle::Stab),
             GearKind::Sword => m(1.25, 0.75, 4.0, MeleeStyle::Cleave),
             GearKind::Spear => m(1.3, 0.95, 16.0, MeleeStyle::Pierce),
             GearKind::Hammer => m(2.6, 1.5, 2.0, MeleeStyle::Slam),
@@ -463,7 +465,7 @@ impl Gear {
         let pct = |v: f32| (v * 100.0).round();
         if let Some(m) = self.kind.melee() {
             let how = match m.style {
-                MeleeStyle::Single if m.cooldown < 0.6 => "quick stabs",
+                MeleeStyle::Stab => "quick stabs, one at a time",
                 MeleeStyle::Single => "one at a time",
                 MeleeStyle::Cleave => "hits all in reach",
                 MeleeStyle::Pierce => "long reach, runs through",

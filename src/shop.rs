@@ -21,7 +21,7 @@ pub const STOCK: [Option<Item>; SPOTS] = [
     Some(Item::Food),
     Some(Item::Treadmill),
     Some(Item::Feeder),
-    None,
+    Some(Item::Wall),
     Some(Item::Gear(Gear { kind: GearKind::Cap, tier: 1 })),
     Some(Item::Gear(Gear { kind: GearKind::Dagger, tier: 1 })),
     Some(Item::Gear(Gear { kind: GearKind::Sling, tier: 1 })),
@@ -60,6 +60,7 @@ pub fn price(item: Item) -> u32 {
         Item::Food => 5,
         Item::Treadmill => 100,
         Item::Feeder => 500,
+        Item::Wall => 500,
         Item::Plate => 2,
         Item::FishTank => 150,
         Item::Gear(g) => match g.kind.slot() {
@@ -400,6 +401,7 @@ mod tests {
         assert_eq!(price(Item::Food), 5);
         assert_eq!(price(Item::Treadmill), 100);
         assert_eq!(price(Item::Feeder), 500);
+        assert_eq!(price(Item::Wall), 500);
         for item in [Item::Food, Item::Treadmill, Item::Feeder] {
             assert!(STOCK.contains(&Some(item)), "{item:?} isn't for sale");
         }

@@ -684,7 +684,9 @@ pub fn frontier(unlocked: &UnlockedRooms) -> Option<u32> {
     (1..=FLOORS).take_while(|&n| unlocked.contains(floor_room(n))).last()
 }
 
-/// Everything needed to put the tower back as it was: every floor locked, no enemies or shots, and the camera off any floor that closed.
+/// Everything needed to put the tower back as it was: every floor locked, no
+/// enemies or shots, and the camera off any floor that closed (back at the
+/// tower door).
 #[derive(SystemParam)]
 struct Reset<'w, 's> {
     commands: Commands<'w, 's>,
@@ -705,8 +707,10 @@ impl Reset<'_, '_> {
         for e in &self.spawned {
             self.commands.entity(e).remove::<FloorSpawned>();
         }
+        // Watching a floor that closed: back out to the tower door, where
+        // the run ended (and where a fallen pet's remains are left).
         if !self.unlocked.contains(self.rooms.current) {
-            self.focus(ROOM_HOME, HOME_SPOT);
+            self.focus(ROOM_HALL2, tower_door_anchor() + Vec2::new(17.0, -30.0));
         }
     }
 
@@ -980,7 +984,7 @@ fn pet_fight(
         MeleeStyle::Cleave => kind.pet_reach() + melee.reach + 4.0,
         MeleeStyle::Pierce => reach + PIERCE_LENGTH,
         MeleeStyle::Slam => SLAM_RADIUS,
-        MeleeStyle::Single => reach,
+        MeleeStyle::Single | MeleeStyle::Stab => reach,
     };
     fx::swing(&mut commands, &fx_art, parent.parent(), melee.style, pos, at, covers);
     for (entity, tf, r, mut enemy) in &mut enemies {
@@ -990,7 +994,7 @@ fn pet_fight(
         let d = tf.translation.truncate() - pos;
         let hit = entity == target
             || match melee.style {
-                MeleeStyle::Single => false,
+                MeleeStyle::Single | MeleeStyle::Stab => false,
                 // Everything in reach on the side it's facing.
                 MeleeStyle::Cleave => d.length() <= enemy.kind.pet_reach() + melee.reach + 4.0 && d.dot(facing) > 0.0,
                 // A line straight out ahead.
