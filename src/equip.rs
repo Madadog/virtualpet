@@ -296,6 +296,7 @@ fn pet_under_cursor(hover: &HoverMap, pets: &Query<&mut VirtualPet>) -> Option<E
 /// into it (swapping with gear for the same slot there), onto another pet
 /// hands it over. A click takes it off into the first free inventory slot.
 fn drag_equipment(
+    ui: Res<UiScale>,
     mut commands: Commands,
     assets: Res<AssetServer>,
     mouse: Res<ButtonInput<MouseButton>>,
@@ -338,8 +339,8 @@ fn drag_equipment(
             node.display = Display::Flex;
             node.width = Val::Px(size.x);
             node.height = Val::Px(size.y);
-            node.left = Val::Px(c.x - size.x / 2.0);
-            node.top = Val::Px(c.y - size.y / 2.0);
+            node.left = Val::Px(c.x / ui.0 - size.x / 2.0);
+            node.top = Val::Px(c.y / ui.0 - size.y / 2.0);
         }
         return;
     }
@@ -475,6 +476,7 @@ fn equip_on_press(
 
 /// Describes the gear under the cursor: in an inventory slot or the panel.
 fn gear_tooltip(
+    ui: Res<UiScale>,
     windows: Query<&Window>,
     inv: Res<Inventory>,
     shown: Res<ShownPet>,
@@ -503,7 +505,8 @@ fn gear_tooltip(
         }
     });
     let window = windows.single().ok();
-    let cursor = window.and_then(|w| w.cursor_position());
+    // In the UI's units (see `UiScale`), as the tooltip's placed in them.
+    let cursor = window.and_then(|w| w.cursor_position()).map(|c| c / ui.0);
     let busy = mouse.pressed(MouseButton::Left) || drag.0.is_some();
     let (Some((title, about, color)), Some(cursor), false) = (from_inv.or(from_panel), cursor, busy) else {
         if node.display != Display::None {
@@ -519,7 +522,7 @@ fn gear_tooltip(
         text.set_if_neq(Text::new(about));
     }
     let size = computed.size() * computed.inverse_scale_factor();
-    let screen = window.map_or(Vec2::new(640.0, 480.0), |w| w.size());
+    let screen = window.map_or(Vec2::new(640.0, 480.0), |w| w.size()) / ui.0;
     let at = crate::tooltip::place(cursor, size, screen);
     node.display = Display::Flex;
     node.left = Val::Px(at.x.round());

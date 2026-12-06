@@ -211,10 +211,11 @@ fn run_out(pet: &VirtualPet) -> bool {
 /// Shows the cards that should be up, fills in their stats and keeps each
 /// above its pet's head.
 fn update_cards(
+    ui: Res<UiScale>,
     mut commands: Commands,
     controller: Res<RtsController>,
     rooms: Res<Rooms>,
-    camera: Query<(&Camera, &GlobalTransform)>,
+    camera: Query<(&Camera, &GlobalTransform), With<crate::room::CameraController>>,
     images: Res<Assets<Image>>,
     pets: Query<(&VirtualPet, &RoomId, &GlobalTransform, &Sprite, Option<&Hovered>, Has<Raised>)>,
     mut cards: Query<(Entity, &PetCard, &mut Node, &ComputedNode, &mut BorderColor, &mut GlobalZIndex)>,
@@ -260,7 +261,7 @@ fn update_cards(
         // the top of the sprite.
         let height = images.get(&sprite.image).map_or(32.0, |i| i.height() as f32);
         let head = tf.translation() + Vec3::new(0.0, height * tf.scale().y, 0.0);
-        let Ok(at) = cam.world_to_viewport(cam_tf, head) else {
+        let Ok(at) = cam.world_to_viewport(cam_tf, head).map(|at| at / ui.0) else {
             if node.display != Display::None {
                 node.display = Display::None;
             }

@@ -15,6 +15,7 @@
 use std::fs;
 
 use bevy::input::ButtonState;
+use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::input::mouse::{MouseButtonInput, MouseScrollUnit, MouseWheel};
 use bevy::input::touch::TouchPhase;
 use bevy::prelude::*;
@@ -145,6 +146,16 @@ pub enum Action {
     Save,
     /// Reload the world from disk.
     Load,
+    /// Press and let go of a key.
+    Key(KeyCode),
+    /// Put up the title screen (scenarios start without it).
+    ShowTitle,
+    /// Move the cursor onto the menu button with these words.
+    CursorToButton(&'static str),
+    /// Turn pixel-perfect drawing on or off.
+    PixelPerfect(bool),
+    /// Draw the UI at this scale.
+    UiScale(f32),
     /// Quit the app (ends the scenario run).
     Exit,
 }
@@ -157,6 +168,9 @@ pub struct ScenarioPlugin {
 impl Plugin for ScenarioPlugin {
     fn build(&self, app: &mut App) {
         fs::create_dir_all(SHOT_DIR).ok();
+        // Saves and settings go somewhere of their own (and start afresh).
+        crate::save::keep_apart();
+        fs::remove_dir_all(crate::save::save_dir()).ok();
         // A command that fails (say, on an entity that's gone) panics in a
         // release build; make it fail the run here too, not just warn.
         app.insert_resource(bevy::ecs::error::FallbackErrorHandler(bevy::ecs::error::panic))
@@ -187,7 +201,7 @@ fn run_scenario(
     mut cam: Query<&mut CameraController>,
     mut exit: MessageWriter<AppExit>,
     mut windows: Query<(Entity, &mut Window)>,
-    camera: Query<(&Camera, &GlobalTransform)>,
+    camera: Query<(&Camera, &GlobalTransform), With<crate::room::CameraController>>,
     items: Query<(&CarriableKind, &RoomId, &GlobalTransform)>,
     mut pets: Query<(Entity, &mut VirtualPet, &GlobalTransform)>,
     slots: Query<(&Slot, &UiGlobalTransform, &ComputedNode)>,
@@ -331,14 +345,14 @@ fn run_scenario(
         }
         Action::CursorToSlot(i) => {
             match slots.iter().find(|(s, ..)| s.0 == i) {
-                Some((_, tf, node)) => set_cursor(tf.translation * node.inverse_scale_factor(), &mut windows, &mut input),
+                Some((_, tf, _)) => set_cursor(tf.translation / windows.single().map_or(1.0, |w| w.1.scale_factor()), &mut windows, &mut input),
                 None => warn!("scenario: no slot {i}"),
             }
             true
         }
         Action::CursorToGrip => {
-            if let Ok((tf, node)) = grip.single() {
-                set_cursor(tf.translation * node.inverse_scale_factor(), &mut windows, &mut input);
+            if let Ok((tf, _)) = grip.single() {
+                set_cursor(tf.translation / windows.single().map_or(1.0, |w| w.1.scale_factor()), &mut windows, &mut input);
             }
             true
         }
@@ -411,7 +425,7 @@ fn run_scenario(
         }
         Action::CursorToEquipSlot(slot) => {
             match world.equip_slots.iter().find(|(s, ..)| s.0 == slot) {
-                Some((_, tf, node)) => set_cursor(tf.translation * node.inverse_scale_factor(), &mut windows, &mut input),
+                Some((_, tf, _)) => set_cursor(tf.translation / windows.single().map_or(1.0, |w| w.1.scale_factor()), &mut windows, &mut input),
                 None => warn!("scenario: no gear slot {slot:?}"),
             }
             true
@@ -456,6 +470,39 @@ fn run_scenario(
             commands.trigger(SaveRequest);
             true
         }
+        Action::Key(code) => {
+            let window = windows.single().map(|(e, _)| e).unwrap_or(Entity::PLACEHOLDER);
+            let state = if runner.wait == 0 { ButtonState::Pressed } else { ButtonState::Released };
+            world.keys.write(KeyboardInput {
+                key_code: code,
+                logical_key: Key::Unidentified(bevy::input::keyboard::NativeKey::Unidentified),
+                state,
+                text: None,
+                repeat: false,
+                window,
+            });
+            runner.wait += 1;
+            runner.wait > 1
+        }
+        Action::ShowTitle => {
+            world.menu.show_title();
+            true
+        }
+        Action::CursorToButton(label) => {
+            match world.buttons.iter().find(|(l, ..)| l.0 == label) {
+                Some((_, tf, _)) => set_cursor(tf.translation / windows.single().map_or(1.0, |w| w.1.scale_factor()), &mut windows, &mut input),
+                None => warn!("scenario: no button {label}"),
+            }
+            true
+        }
+        Action::PixelPerfect(on) => {
+            world.settings.pixel_perfect = on;
+            true
+        }
+        Action::UiScale(scale) => {
+            world.settings.ui_scale = scale;
+            true
+        }
         Action::Load => {
             commands.trigger(LoadRequest);
             true
@@ -483,6 +530,10 @@ struct ScenarioWorld<'w, 's> {
     coin_rng: ResMut<'w, crate::gold::CoinRng>,
     tower: Option<Res<'w, crate::tower::Tower>>,
     plates: Query<'w, 's, &'static mut crate::behavior::Plate>,
+    keys: MessageWriter<'w, KeyboardInput>,
+    menu: ResMut<'w, crate::menu::Menu>,
+    settings: ResMut<'w, crate::settings::Settings>,
+    buttons: Query<'w, 's, (&'static crate::menu::MenuLabel, &'static UiGlobalTransform, &'static ComputedNode)>,
 }
 
 /// Where synthetic mouse input is written: the typed messages and the
@@ -501,7 +552,7 @@ struct MouseWriters<'w> {
 fn move_cursor(
     world: Vec2,
     windows: &mut Query<(Entity, &mut Window)>,
-    camera: &Query<(&Camera, &GlobalTransform)>,
+    camera: &Query<(&Camera, &GlobalTransform), With<crate::room::CameraController>>,
     input: &mut MouseWriters,
 ) {
     let Ok((camera, camera_tf)) = camera.single() else {

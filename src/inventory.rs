@@ -69,7 +69,7 @@ impl Plugin for InventoryPlugin {
             .add_systems(Startup, setup_inventory)
             .add_systems(
                 Update,
-                (slot_keys, drag_slots, sync_tool, lift_panel, draw_slots, held_cursor, launch_flights, fly_items)
+                (slot_keys.run_if(crate::menu::menu_closed), drag_slots, sync_tool, lift_panel, draw_slots, held_cursor, launch_flights, fly_items)
                     .chain()
                     .in_set(InventorySet),
             )
@@ -586,17 +586,10 @@ const SLOT_KEYS: [KeyCode; HOTBAR] = [
     KeyCode::Digit8,
 ];
 
-/// 1-8 take a hotbar slot in hand; Esc goes back to the hand.
+/// 1-8 take a hotbar slot in hand (Esc going back to the hand is `menu::esc`).
 fn slot_keys(key: Res<ButtonInput<KeyCode>>, mut inv: ResMut<Inventory>) {
     for (i, k) in SLOT_KEYS.iter().enumerate() {
         if key.just_pressed(*k) {
-            inv.selected = i;
-        }
-    }
-    if key.just_pressed(KeyCode::Escape) {
-        let hand = inv.slots.iter().position(|s| s.is_some_and(|s| s.item == Item::Hand));
-        let empty = inv.slots.iter().position(Option::is_none);
-        if let Some(i) = hand.or(empty) {
             inv.selected = i;
         }
     }
@@ -622,6 +615,7 @@ fn slot_pressed(
 /// on release: onto another slot moves it there; a press that never moved
 /// takes the slot in hand.
 fn drag_slots(
+    ui: Res<UiScale>,
     mouse: Res<ButtonInput<MouseButton>>,
     windows: Query<&Window>,
     mut drag: ResMut<SlotDrag>,
@@ -671,8 +665,8 @@ fn drag_slots(
         node.display = Display::Flex;
         node.width = Val::Px(size.x);
         node.height = Val::Px(size.y);
-        node.left = Val::Px(c.x - size.x / 2.0);
-        node.top = Val::Px(c.y - size.y / 2.0);
+        node.left = Val::Px(c.x / ui.0 - size.x / 2.0);
+        node.top = Val::Px(c.y / ui.0 - size.y / 2.0);
     }
 }
 
@@ -687,6 +681,7 @@ fn sync_tool(inv: Res<Inventory>, mut tool: ResMut<Tool>) {
 /// screen, keeps it open while the cursor is anywhere on it, and lifts or
 /// drops it to match.
 fn lift_panel(
+    ui: Res<UiScale>,
     time: Res<Time>,
     windows: Query<&Window>,
     mut lift: ResMut<Lift>,
@@ -694,7 +689,8 @@ fn lift_panel(
     mut grip: Query<(&ComputedNode, &UiGlobalTransform, &mut BackgroundColor), With<Grip>>,
     mut row: Query<&mut Node, With<PanelRow>>,
 ) {
-    let cursor = windows.single().ok().and_then(|w| w.cursor_position());
+    // In the UI's units (see `UiScale`), like the nodes it's checked against.
+    let cursor = windows.single().ok().and_then(|w| w.cursor_position()).map(|c| c / ui.0);
     // Whether the cursor is within a node's width and from its top edge
     // down to the bottom of the window.
     let below_top = |node: &ComputedNode, tf: &UiGlobalTransform| {
@@ -788,6 +784,7 @@ fn draw_slots(
 /// inventory), or what's being dragged in from the world, over the
 /// inventory.
 fn held_cursor(
+    ui: Res<UiScale>,
     tool: Res<Tool>,
     lift: Res<Lift>,
     drag: Res<SlotDrag>,
@@ -811,8 +808,8 @@ fn held_cursor(
         node.width = Val::Px(size.x);
         node.height = Val::Px(size.y);
         node.display = Display::Flex;
-        node.left = Val::Px(c.x - size.x / 2.0);
-        node.top = Val::Px(c.y - size.y / 2.0);
+        node.left = Val::Px(c.x / ui.0 - size.x / 2.0);
+        node.top = Val::Px(c.y / ui.0 - size.y / 2.0);
         return;
     }
     let show = !tool.is_hand() && lift.amount == 0.0 && drag.0.is_none() && carried.item.is_none();
@@ -831,8 +828,8 @@ fn held_cursor(
     node.width = Val::Px(size.x);
     node.height = Val::Px(size.y);
     node.display = Display::Flex;
-    node.left = Val::Px(cursor.x + CURSOR_ICON_OFFSET.x);
-    node.top = Val::Px(cursor.y + CURSOR_ICON_OFFSET.y);
+    node.left = Val::Px(cursor.x / ui.0 + CURSOR_ICON_OFFSET.x);
+    node.top = Val::Px(cursor.y / ui.0 + CURSOR_ICON_OFFSET.y);
 }
 
 /// Sends off an icon for each [`ItemFlight`].
@@ -862,6 +859,7 @@ fn launch_flights(mut commands: Commands, assets: Res<AssetServer>, mut flights:
 /// Flies stored things into their slots along an arc, shrinking a little as
 /// they land.
 fn fly_items(
+    ui: Res<UiScale>,
     mut commands: Commands,
     time: Res<Time>,
     slots: Query<(&Slot, &UiGlobalTransform, &ComputedNode)>,
@@ -876,8 +874,10 @@ fn fly_items(
         let to = tf.translation * slot_node.inverse_scale_factor();
         let t = (f.age / FLIGHT_TIME).min(1.0);
         let ease = t * t * (3.0 - 2.0 * t);
-        let lift = (f.from.distance(to) * 0.3).min(80.0) * (1.0 - (2.0 * t - 1.0).powi(2));
-        let at = f.from.lerp(to, ease) - Vec2::Y * lift;
+        let lift = (f.from.distance(to * ui.0) / ui.0 * 0.3).min(80.0) * (1.0 - (2.0 * t - 1.0).powi(2));
+        // It set off from a point on the window; the slot's in the UI's units.
+        let from = f.from / ui.0;
+        let at = from.lerp(to, ease) - Vec2::Y * lift;
         let size = computed.size() * computed.inverse_scale_factor();
         node.left = Val::Px((at.x - size.x / 2.0).round());
         node.top = Val::Px((at.y - size.y / 2.0).round());

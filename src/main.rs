@@ -35,7 +35,9 @@ mod fish;
 mod fx;
 mod gear;
 mod gold;
+mod canvas;
 mod habits;
+mod menu;
 mod haul;
 mod feeder;
 mod layout;
@@ -46,6 +48,7 @@ mod room;
 mod roomgen;
 mod rts;
 mod save;
+mod settings;
 mod stage;
 mod inventory;
 mod petcard;
@@ -107,6 +110,7 @@ fn main() {
         petcard::PetCardPlugin,
     ))
     .add_plugins((tower::TowerPlugin, equip::EquipPlugin, travel::TravelPlugin, habits::HabitsPlugin, DepthPlugin, fx::FxPlugin, moods::MoodsPlugin, feeder::FeederPlugin, preview::PreviewPlugin, haul::HaulPlugin))
+    .add_plugins((settings::SettingsPlugin, canvas::CanvasPlugin, menu::MenuPlugin))
     .insert_resource(ClearColor(Color::srgb(0.9, 0.9, 0.9)))
     .insert_resource(Cursor {
         carrying: None,
@@ -967,6 +971,155 @@ fn scenario(name: &str) -> Vec<Action> {
         // Habits: Pochi piles empty plates; Mochi throws hers (one shard is
         // swept up), pockets coins while the camera's away, and drops them
         // when she dies, leaving her remains.
+        // The menus: the title, a new game in slot 2, the pause menu, saving,
+        // the settings (a bigger UI, pixel-perfect drawing), and loading.
+        "menus" => vec![
+            Action::WaitReady,
+            Action::Wait(30),
+            Action::ShowTitle,
+            Action::Wait(5),
+            Action::Shot("m01_title"),
+            Action::CursorToButton("New game"),
+            Action::Wait(3),
+            Action::Shot("m02_title_hover"),
+            Action::Click,
+            Action::Wait(5),
+            Action::Shot("m03_new_game"),
+            Action::CursorToButton("Slot 2"),
+            Action::Wait(2),
+            Action::Click,
+            Action::Wait(30),
+            Action::Shot("m04_welcome"),
+            Action::Click,
+            Action::Wait(10),
+            Action::GiveGold(123.0),
+            Action::Key(KeyCode::Escape),
+            Action::Wait(5),
+            Action::Shot("m05_pause"),
+            Action::CursorToButton("Save game"),
+            Action::Wait(2),
+            Action::Click,
+            Action::Wait(5),
+            Action::Shot("m06_save_slots"),
+            Action::CursorToButton("Slot 2"),
+            Action::Wait(2),
+            Action::Click,
+            Action::Wait(5),
+            Action::Shot("m07_saved"),
+            Action::CursorToButton("Settings"),
+            Action::Wait(2),
+            Action::Click,
+            Action::Wait(5),
+            Action::Shot("m08_settings"),
+            Action::CursorToButton("UI bigger"),
+            Action::Wait(2),
+            Action::Click,
+            Action::Wait(3),
+            Action::CursorToButton("UI bigger"),
+            Action::Wait(2),
+            Action::Click,
+            Action::Wait(3),
+            Action::CursorToButton("Pixel-perfect"),
+            Action::Wait(2),
+            Action::Click,
+            Action::Wait(5),
+            Action::Shot("m09_settings_changed"),
+            Action::Key(KeyCode::Escape),
+            Action::Wait(3),
+            Action::Key(KeyCode::Escape),
+            Action::Wait(20),
+            Action::CursorToScreen(Vec2::new(600.0, 60.0)),
+            Action::Wait(10),
+            Action::Shot("m10_pixel_big_ui"),
+            Action::Scroll(1.0),
+            Action::Wait(60),
+            Action::Shot("m11_pixel_zoomed"),
+            Action::PetHealth("Pochi", 50.0),
+            Action::CursorToPet("Pochi", Vec2::new(0.0, 12.0)),
+            Action::Wait(4),
+            Action::Shot("m12_pixel_hover_card"),
+            Action::Overview(true),
+            Action::Wait(60),
+            Action::Shot("m13_pixel_overview"),
+            Action::Overview(false),
+            Action::Key(KeyCode::Escape),
+            Action::Wait(3),
+            Action::CursorToButton("Main menu"),
+            Action::Wait(2),
+            Action::Click,
+            Action::Wait(3),
+            Action::CursorToButton("Load game"),
+            Action::Wait(2),
+            Action::Click,
+            Action::Wait(5),
+            Action::Shot("m14_load"),
+            Action::CursorToButton("Slot 2"),
+            Action::Wait(2),
+            Action::Click,
+            Action::Wait(30),
+            Action::Shot("m15_loaded"),
+            Action::Exit,
+        ],
+        // Pixel-perfect drawing against the usual, at 2x and at 3x (scrolled in
+        // a notch), and with the room glimpsed mid-glide.
+        "pixel" => vec![
+            Action::WaitReady,
+            Action::UnlockAll,
+            Action::Focus(ROOM_HOME),
+            Action::Wait(60),
+            Action::Shot("p01_off"),
+            Action::PixelPerfect(true),
+            Action::Wait(5),
+            Action::Shot("p02_on"),
+            Action::CursorToScreen(Vec2::new(320.0, 260.0)),
+            Action::Scroll(1.0),
+            Action::Wait(60),
+            Action::Shot("p04_on_3x"),
+            Action::PixelPerfect(false),
+            Action::Wait(5),
+            Action::Shot("p03_off_3x"),
+            Action::PixelPerfect(true),
+            Action::Focus(ROOM_GYM),
+            Action::Wait(4),
+            Action::Shot("p05_gliding"),
+            Action::Exit,
+        ],
+        // A bigger UI: tooltips, the pet card, flying items and the bag all
+        // still line up with the cursor.
+        "uiscale" => vec![
+            Action::WaitReady,
+            Action::UnlockAll,
+            Action::GiveGold(600.0),
+            Action::UiScale(1.5),
+            Action::Focus(ROOM_SHOP),
+            Action::Wait(40),
+            Action::CursorToShopSpot(1),
+            Action::Wait(4),
+            Action::Shot("u01_shop_tip"),
+            Action::Click,
+            Action::Wait(6),
+            Action::Shot("u02_flying"),
+            Action::Focus(ROOM_HOME),
+            Action::Wait(40),
+            Action::CursorToPet("Pochi", Vec2::new(0.0, 12.0)),
+            Action::Wait(4),
+            Action::Shot("u03_pet_card"),
+            Action::CursorToGrip,
+            Action::Wait(30),
+            Action::CursorToSlot(10),
+            Action::Wait(4),
+            Action::Shot("u04_bag"),
+            Action::CursorToSlot(1),
+            Action::Wait(2),
+            Action::MouseDown,
+            Action::Wait(3),
+            Action::CursorToSlot(12),
+            Action::Wait(3),
+            Action::Shot("u05_slot_drag"),
+            Action::MouseUp,
+            Action::Wait(3),
+            Action::Exit,
+        ],
         // Mochi and remains: coming into a room with some in it (again and
         // again, as it's one time in five), she takes hold of them and drags
         // them about, through doors too; take them off her and she's put out.
@@ -1549,7 +1702,7 @@ fn populate_outside(commands: &mut Commands, asset_server: &AssetServer, room: E
     spawn_character(commands, room, asset_server, id, starting_pet(2), Vec2::new(0.0, -62.0), Color::WHITE);
 }
 
-fn setup(
+pub(crate) fn setup(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
     mut images: ResMut<Assets<Image>>,
@@ -1568,16 +1721,13 @@ fn setup(
     let mut rooms = spawn_rooms(&mut commands, &asset_server, &mut images, &defs, &links);
     commands.insert_resource(UnlockedRooms::starting(&defs));
 
-    // A readable save takes over the world; otherwise start a fresh game by
-    // populating each room with its authored entities. Scenario runs always
-    // start fresh (ignoring any save on disk) so they are deterministic.
-    let loaded = if auto {
-        None
-    } else if save::save_exists() {
-        save::read_save()
-    } else {
-        None
-    };
+    // The last game saved takes over the world (behind the main menu, see
+    // `menu`); otherwise start a fresh game by populating each room with its
+    // authored entities. Scenario runs always start fresh (ignoring any save
+    // on disk) so they are deterministic.
+    let slot = if auto { None } else { save::latest_slot() };
+    commands.insert_resource(save::CurrentSlot(slot.unwrap_or(1)));
+    let loaded = slot.and_then(save::read_save);
     if let Some(data) = loaded {
         rooms.current = RoomId(data.current);
         commands.insert_resource(save::PendingLoad(data));
@@ -1592,10 +1742,6 @@ fn setup(
     commands.insert_resource(rooms);
     commands.insert_resource(WorldDefs { defs, links });
 
-    // The welcome textbox covers the play area; hide it during scenario captures.
-    if !auto {
-        commands.spawn(textbox(&asset_server));
-    }
 }
 
 /// Spawns a selectable character as a child of `room`, positioned in room-local
@@ -1916,7 +2062,7 @@ fn dismiss_welcome(mut commands: Commands, mouse: Res<ButtonInput<MouseButton>>,
     }
 }
 
-fn textbox(asset_server: &AssetServer) -> impl Bundle + use<> {
+pub(crate) fn textbox(asset_server: &AssetServer) -> impl Bundle + use<> {
     (
         Welcome,
         Node {
@@ -1929,6 +2075,8 @@ fn textbox(asset_server: &AssetServer) -> impl Bundle + use<> {
         // This container fills the whole screen; without IGNORE it would block
         // picking for every sprite behind it.
         Pickable::IGNORE,
+        // Over the pets' cards.
+        GlobalZIndex(50),
         children![(
             Node {
                 width: Val::Percent(80.0),
@@ -2097,7 +2245,7 @@ fn carry_on_press(
 fn carry_follow_cursor(
     cursor: Res<Cursor>,
     windows: Query<&Window>,
-    camera: Single<(&Camera, &GlobalTransform)>,
+    camera: Single<(&Camera, &GlobalTransform), With<CameraController>>,
     rooms: Res<Rooms>,
     room_q: Query<&room::Room>,
     images: Res<Assets<Image>>,
@@ -2174,7 +2322,7 @@ fn carry_release(
     mut commands: Commands,
     mut cursor: ResMut<Cursor>,
     windows: Query<&Window>,
-    camera: Single<(&Camera, &GlobalTransform)>,
+    camera: Single<(&Camera, &GlobalTransform), With<CameraController>>,
     rooms: Res<Rooms>,
     room_q: Query<&room::Room>,
     images: Res<Assets<Image>>,

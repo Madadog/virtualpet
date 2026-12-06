@@ -339,6 +339,7 @@ fn setup_tooltip(mut commands: Commands, assets: Res<AssetServer>) {
 
 #[allow(clippy::type_complexity)]
 fn update_tooltip(
+    ui: Res<UiScale>,
     time: Res<Time>,
     mut refused: ResMut<Refused>,
     rooms: Res<Rooms>,
@@ -356,7 +357,8 @@ fn update_tooltip(
         return;
     };
     let hovered = spots.iter().find(|(s, room, h)| h.0 && s.item.is_some() && **room == rooms.current);
-    let cursor = windows.single().ok().and_then(|w| w.cursor_position().map(|c| (c, w.size())));
+    // In the UI's units (see `UiScale`), as the tooltip's placed in them.
+    let cursor = windows.single().ok().and_then(|w| w.cursor_position().map(|c| (c / ui.0, w.size() / ui.0)));
     let (Some((spot, ..)), Some((cursor, window))) = (hovered, cursor) else {
         if node.display != Display::None {
             node.display = Display::None;

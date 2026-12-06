@@ -50,7 +50,18 @@ impl Plugin for RoomPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Rooms>()
             .init_resource::<CameraDrag>()
-            .add_systems(Update, (size_rooms, run_layout, update_dim, scroll_zoom, drag_pan, camera_control).chain());
+            .add_systems(
+                Update,
+                (
+                    size_rooms,
+                    run_layout,
+                    update_dim,
+                    // The view stays put while a menu's up.
+                    (scroll_zoom, drag_pan, camera_control).run_if(crate::menu::menu_closed),
+                )
+                    .chain()
+                    .in_set(CameraSet),
+            );
     }
 }
 
@@ -159,6 +170,10 @@ const DOOR_Z: f32 = 0.2;
 /// its contents. Hidden over the focused room, where it can't be picked.
 #[derive(Component)]
 pub struct DimOverlay;
+
+/// Rooms laid out, and the camera moved for the frame.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CameraSet;
 
 /// 2D camera state. `offset` is the *target* centre — manual panning and door
 /// clicks move it, it is clamped each frame to the current room, and the

@@ -109,7 +109,7 @@ fn door_spot(anchor: Vec2, wall: Wall, map: Option<&Image>) -> Vec2 {
 /// Turns a right-click into a [`MoveClick`], noting a door under the cursor.
 fn handle_click(
     mouse: Res<ButtonInput<MouseButton>>,
-    camera: Single<(&Camera, &GlobalTransform)>,
+    camera: Single<(&Camera, &GlobalTransform), With<crate::room::CameraController>>,
     windows: Query<&Window>,
     hover: Res<HoverMap>,
     doors: Query<(), With<Door>>,

@@ -292,6 +292,7 @@ fn status_line(
 
 /// Fills in and places the tooltip for the door or room under the cursor.
 fn update_tooltip(
+    ui: Res<UiScale>,
     time: Res<Time>,
     world: Res<WorldDefs>,
     rooms: Res<Rooms>,
@@ -320,7 +321,8 @@ fn update_tooltip(
             .find(|(id, h, vis)| h.0 && vis.get() && **id != rooms.current)
             .map(|(id, _, _)| (*id, false))
     });
-    let cursor = windows.single().ok().and_then(|w| w.cursor_position().map(|c| (c, w.size())));
+    // In the UI's units (see `UiScale`), as the tooltip's placed in them.
+    let cursor = windows.single().ok().and_then(|w| w.cursor_position().map(|c| (c / ui.0, w.size() / ui.0)));
     let (Some((id, door)), Some((cursor, window))) = (hovered, cursor) else {
         if node.display != Display::None {
             node.display = Display::None;

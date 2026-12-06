@@ -177,7 +177,7 @@ pub fn floor_at<'a>(
 }
 
 /// The cursor's position in the world.
-fn cursor_world(windows: &Query<&Window>, camera: &Query<(&Camera, &GlobalTransform)>) -> Option<Vec2> {
+fn cursor_world(windows: &Query<&Window>, camera: &Query<(&Camera, &GlobalTransform), With<crate::room::CameraController>>) -> Option<Vec2> {
     windows
         .single()
         .ok()
@@ -190,7 +190,7 @@ fn cursor_world(windows: &Query<&Window>, camera: &Query<(&Camera, &GlobalTransf
 #[derive(SystemParam)]
 pub(crate) struct Floors<'w, 's> {
     windows: Query<'w, 's, &'static Window>,
-    camera: Query<'w, 's, (&'static Camera, &'static GlobalTransform)>,
+    camera: Query<'w, 's, (&'static Camera, &'static GlobalTransform), With<crate::room::CameraController>>,
     rooms: Res<'w, Rooms>,
     room_q: Query<'w, 's, &'static Room>,
     images: Res<'w, Assets<Image>>,

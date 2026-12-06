@@ -1,4 +1,11 @@
-//! Save/load to a RON file.
+//! Save/load to RON files, one per save slot.
+//!
+//! There are [`SLOTS`] slots the player saves to and loads from (see
+//! [`crate::menu`]), `saves/slot<n>.ron`; the game being played belongs to
+//! [`CurrentSlot`]. Scenario runs keep their saves (and settings) in a
+//! folder of their own, `saves/scenario`, so they never touch the player's.
+//! A save from before there were slots (`saves/world.ron`) reads as slot 1
+//! until slot 1 is saved.
 //!
 //! The world's static shape (which rooms exist, their art and doors) comes from
 //! the authored [`WorldDefs`] and is rebuilt every launch, and laid out again by
@@ -8,11 +15,13 @@
 //! never invalidates an old save.
 //!
 //! Saving and loading are driven by the [`SaveRequest`] / [`LoadRequest`]
-//! events, so they can be triggered by a keypress (F5/F9) or by the automation
-//! scenarios — without faking input.
+//! events (on the current slot), so they can be triggered by a keypress
+//! (F5/F9), the menus or the automation scenarios — without faking input. A
+//! [`NewGameRequest`] starts the world afresh.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -39,7 +48,52 @@ use crate::{
     ROOM_HOME, ROOM_TRASH, spawn_character, spawn_item, starting_pet,
 };
 
-const SAVE_PATH: &str = "saves/world.ron";
+/// The slots the player can save to (1 to this).
+pub const SLOTS: u8 = 3;
+/// Where the one save went before there were slots.
+const LEGACY_PATH: &str = "saves/world.ron";
+
+/// Whether this is a scenario run, keeping its files apart.
+static SCENARIO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Keeps this run's saves and settings apart from the player's (for
+/// scenarios).
+pub fn keep_apart() {
+    SCENARIO.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The folder saves and settings go in.
+pub fn save_dir() -> &'static str {
+    if SCENARIO.load(std::sync::atomic::Ordering::Relaxed) { "saves/scenario" } else { "saves" }
+}
+
+/// The slot the game being played is saved to and loaded from.
+#[derive(Resource, Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CurrentSlot(pub u8);
+
+impl Default for CurrentSlot {
+    fn default() -> Self {
+        Self(1)
+    }
+}
+
+/// The file a slot is saved to.
+pub fn slot_path(slot: u8) -> PathBuf {
+    PathBuf::from(format!("{}/slot{slot}.ron", save_dir()))
+}
+
+/// The file a slot is read from: its own, or for slot 1 with none yet, the
+/// save from before slots.
+fn read_path(slot: u8) -> Option<PathBuf> {
+    let own = slot_path(slot);
+    if own.exists() {
+        Some(own)
+    } else if slot == 1 && save_dir() == "saves" && Path::new(LEGACY_PATH).exists() {
+        Some(PathBuf::from(LEGACY_PATH))
+    } else {
+        None
+    }
+}
 
 /// Format version written into new saves; older saves are upgraded by
 /// [`migrate`] when read.
@@ -71,13 +125,20 @@ pub struct SaveRequest;
 #[derive(Event)]
 pub struct LoadRequest;
 
+/// Fired to throw the world away and start a new game in the current slot
+/// (its file is only replaced once the new game is saved).
+#[derive(Event)]
+pub struct NewGameRequest;
+
 pub struct SavePlugin;
 
 impl Plugin for SavePlugin {
     fn build(&self, app: &mut App) {
-        app.add_observer(on_save_request)
+        app.init_resource::<CurrentSlot>()
+            .add_observer(on_save_request)
             .add_observer(on_load_request)
-            .add_systems(Update, (save_keys, load_keys, apply_load));
+            .add_observer(on_new_game)
+            .add_systems(Update, ((save_keys, load_keys).run_if(crate::menu::menu_closed), apply_load));
     }
 }
 
@@ -163,21 +224,59 @@ fn default_food() -> f32 {
 #[derive(Resource)]
 pub struct PendingLoad(pub SaveData);
 
-pub fn save_exists() -> bool {
-    Path::new(SAVE_PATH).exists()
+pub fn save_exists(slot: u8) -> bool {
+    read_path(slot).is_some()
 }
 
-pub fn read_save() -> Option<SaveData> {
-    let text = fs::read_to_string(SAVE_PATH).ok()?;
+pub fn read_save(slot: u8) -> Option<SaveData> {
+    let path = read_path(slot)?;
+    let text = fs::read_to_string(&path).ok()?;
     match ron::from_str(&text) {
         Ok(mut data) => {
             migrate(&mut data);
             Some(data)
         }
         Err(err) => {
-            warn!("failed to parse {SAVE_PATH}: {err}");
+            warn!("failed to parse {}: {err}", path.display());
             None
         }
+    }
+}
+
+/// What a slot holds, for the menus to show.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SlotInfo {
+    /// The pets, and their levels.
+    pub pets: Vec<(String, u32)>,
+    pub gold: f32,
+    /// When it was saved, if the file says.
+    pub saved: Option<SystemTime>,
+}
+
+/// What's saved in `slot`, if anything (and readable).
+pub fn slot_info(slot: u8) -> Option<SlotInfo> {
+    let data = read_save(slot)?;
+    let saved = read_path(slot).and_then(|p| fs::metadata(p).ok()).and_then(|m| m.modified().ok());
+    Some(SlotInfo { pets: data.pets.iter().map(|p| (p.pet.name.clone(), p.pet.level)).collect(), gold: data.gold, saved })
+}
+
+/// The player's slot saved most recently, if any is.
+pub fn latest_slot() -> Option<u8> {
+    (1..=SLOTS)
+        .filter_map(|s| read_path(s).map(|p| (s, fs::metadata(p).and_then(|m| m.modified()).ok())))
+        .max_by_key(|(_, t)| *t)
+        .map(|(s, _)| s)
+}
+
+/// How long ago `then` was, roughly, in words.
+pub fn ago(then: SystemTime, now: SystemTime) -> String {
+    let secs = now.duration_since(then).map_or(0, |d| d.as_secs());
+    match secs {
+        0..60 => "just now".to_string(),
+        60..3600 => format!("{} min ago", secs / 60),
+        3600..86400 => format!("{} h ago", secs / 3600),
+        86400..172800 => "yesterday".to_string(),
+        _ => format!("{} days ago", secs / 86400),
     }
 }
 
@@ -265,6 +364,7 @@ fn load_keys(key: Res<ButtonInput<KeyCode>>, mut commands: Commands) {
 /// (they are children of their room), so they survive room moves.
 fn on_save_request(
     _trigger: On<SaveRequest>,
+    slot: Res<CurrentSlot>,
     rooms: Res<Rooms>,
     gold: Res<Gold>,
     unlocked: Res<UnlockedRooms>,
@@ -327,12 +427,13 @@ fn on_save_request(
             _ => data.coins.push(CoinSave { room: id.0, pos: coin.ground.to_array(), value: coin.value }),
         }
     }
+    let path = slot_path(slot.0);
     match ron::ser::to_string_pretty(&data, ron::ser::PrettyConfig::default()) {
         Ok(text) => {
-            if let Err(err) = fs::create_dir_all("saves").and_then(|_| fs::write(SAVE_PATH, text)) {
-                warn!("failed to write {SAVE_PATH}: {err}");
+            if let Err(err) = fs::create_dir_all(save_dir()).and_then(|_| fs::write(&path, text)) {
+                warn!("failed to write {}: {err}", path.display());
             } else {
-                info!("saved world to {SAVE_PATH}");
+                info!("saved world to {}", path.display());
             }
         }
         Err(err) => warn!("failed to serialize save: {err}"),
@@ -344,32 +445,92 @@ fn on_save_request(
 /// dynamic state for [`apply_load`].
 fn on_load_request(
     _trigger: On<LoadRequest>,
+    slot: Res<CurrentSlot>,
     mut commands: Commands,
-    asset_server: Res<AssetServer>,
-    mut images: ResMut<Assets<Image>>,
-    world: Res<WorldDefs>,
-    mut rooms: ResMut<Rooms>,
-    existing: Query<Entity, With<Room>>,
-    coins: Query<(Entity, &Coin)>,
+    mut clear: ClearWorld,
 ) {
-    let Some(data) = read_save() else {
+    let Some(data) = read_save(slot.0) else {
         return;
     };
-    for entity in &existing {
-        commands.entity(entity).despawn();
-    }
-    // Room contents go with their rooms, but coins flying to the HUD have left
-    // their room; they'd bank gold on top of the loaded amount.
-    for (entity, coin) in &coins {
-        if matches!(coin.state, CoinState::Collected { .. }) {
-            commands.entity(entity).despawn();
+    let mut rebuilt = clear.rebuild(&mut commands);
+    rebuilt.current = RoomId(data.current);
+    *clear.rooms = rebuilt;
+    commands.insert_resource(PendingLoad(data));
+    info!("reloading world from slot {}", slot.0);
+}
+
+/// Starts the world afresh, as the game first starts: every room with its
+/// authored contents, the starting rooms open, no gold, a new inventory.
+fn on_new_game(
+    _trigger: On<NewGameRequest>,
+    mut commands: Commands,
+    mut clear: ClearWorld,
+    mut gold: ResMut<Gold>,
+    mut unlocked: ResMut<UnlockedRooms>,
+    mut inventory: ResMut<Inventory>,
+) {
+    let mut rebuilt = clear.rebuild(&mut commands);
+    for def in &clear.world.defs {
+        if let (Some(populate), Some(&room)) = (def.populate, rebuilt.by_id.get(&def.id)) {
+            populate(&mut commands, &clear.asset_server, room, def.id);
         }
     }
-    let mut rebuilt = spawn_rooms(&mut commands, &asset_server, &mut images, &world.defs, &world.links);
-    rebuilt.current = RoomId(data.current);
-    *rooms = rebuilt;
-    commands.insert_resource(PendingLoad(data));
-    info!("reloading world from {SAVE_PATH}");
+    rebuilt.current = ROOM_HOME;
+    *clear.rooms = rebuilt;
+    gold.0 = 0.0;
+    *unlocked = UnlockedRooms::starting(&clear.world.defs);
+    *inventory = Inventory::default();
+    commands.remove_resource::<PendingLoad>();
+    info!("new game");
+}
+
+/// What has to go before the world's loaded or started afresh.
+#[derive(bevy::ecs::system::SystemParam)]
+struct ClearWorld<'w, 's> {
+    asset_server: Res<'w, AssetServer>,
+    images: ResMut<'w, Assets<Image>>,
+    world: Res<'w, WorldDefs>,
+    rooms: ResMut<'w, Rooms>,
+    tower: Option<ResMut<'w, crate::tower::Tower>>,
+    cursor: Option<ResMut<'w, crate::Cursor>>,
+    selection: Option<ResMut<'w, crate::rts::RtsController>>,
+    existing: Query<'w, 's, Entity, With<Room>>,
+    coins: Query<'w, 's, (Entity, &'static Coin)>,
+    cams: Query<'w, 's, &'static mut crate::room::CameraController>,
+}
+
+impl ClearWorld<'_, '_> {
+    /// Takes the rooms down (and, via the hierarchy, all their contents) and
+    /// puts up new empty ones, forgetting whatever was about the old ones.
+    fn rebuild(&mut self, commands: &mut Commands) -> Rooms {
+        for entity in &self.existing {
+            commands.entity(entity).despawn();
+        }
+        // Room contents go with their rooms, but coins flying to the HUD have
+        // left their room; they'd bank gold on top of the loaded amount.
+        for (entity, coin) in &self.coins {
+            if matches!(coin.state, CoinState::Collected { .. }) {
+                commands.entity(entity).despawn();
+            }
+        }
+        // Nobody's in the tower, or on their way home from it, any more;
+        // nothing's in hand or selected.
+        if let Some(tower) = self.tower.as_mut() {
+            **tower = crate::tower::Tower::default();
+        }
+        if let Some(cursor) = self.cursor.as_mut() {
+            cursor.carrying = None;
+        }
+        if let Some(selection) = self.selection.as_mut() {
+            selection.selected_entity = None;
+        }
+        // The view goes to the room the game's in.
+        for mut cam in &mut self.cams {
+            cam.overview = false;
+            cam.settle = true;
+        }
+        spawn_rooms(commands, &self.asset_server, &mut self.images, &self.world.defs, &self.world.links)
+    }
 }
 
 /// Applies a [`PendingLoad`] once its rooms exist in the world: respawns the

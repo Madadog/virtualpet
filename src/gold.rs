@@ -285,7 +285,7 @@ fn setup_hud(mut commands: Commands, assets: Res<AssetServer>) {
 
 fn track_pointer(
     windows: Query<&Window>,
-    camera: Single<(&Camera, &GlobalTransform)>,
+    camera: Single<(&Camera, &GlobalTransform), With<crate::room::CameraController>>,
     mut pointer: ResMut<PointerWorld>,
 ) {
     let (camera, camera_tf) = *camera;
@@ -297,14 +297,16 @@ fn track_pointer(
 }
 
 fn track_widget(
+    ui: Res<UiScale>,
     icon: Query<(&UiGlobalTransform, &ComputedNode), With<GoldIcon>>,
-    camera: Single<(&Camera, &GlobalTransform)>,
+    camera: Single<(&Camera, &GlobalTransform), With<crate::room::CameraController>>,
     mut target: ResMut<GoldWidgetTarget>,
 ) {
     let (camera, camera_tf) = *camera;
     target.0 = icon.single().ok().and_then(|(tf, node)| {
-        // UI transforms are in physical pixels; the camera wants logical ones.
-        let logical = tf.translation * node.inverse_scale_factor();
+        // UI transforms are in physical pixels; the camera wants logical ones
+        // (the node's scale factor counts the UI's own scale in too).
+        let logical = tf.translation * node.inverse_scale_factor() * ui.0;
         camera.viewport_to_world_2d(camera_tf, logical).ok()
     });
 }
