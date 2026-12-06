@@ -2,8 +2,11 @@
 //!
 //! - Pochi (the girl in the yellow jumper) is tidy: she carries empty plates
 //!   to a pile, which the trash can takes away in one click.
-//! - Mochi (scruffy hair, a glare and a grin) throws empty plates; they
-//!   shatter into shards that each need picking up. While nobody's watching
+//! - Mochi (scruffy hair, a glare and a grin) throws empty plates: she picks
+//!   one up, holds it a moment (you can snatch it off her then), raises it
+//!   over her head and hurls it. They shatter into shards that each need
+//!   picking up. While she's dragging remains about (see [`crate::haul`]) she
+//!   leaves plates alone. While nobody's watching
 //!   her room she also pockets any coins lying nearby, and only lets go of
 //!   them when she dies.
 //! - A pet that dies leaves its remains behind, grey and lying down, and is
@@ -33,6 +36,10 @@ const HAND: Vec3 = Vec3::new(0.0, 14.0, crate::depth::OVER * 0.8);
 /// How far a pile's plates sit above each other, and how many show.
 const PILE_STEP: f32 = 2.0;
 const PILE_SHOWN: u32 = 10;
+/// How long Mochi holds a plate before she throws it, and how high she
+/// lifts it by then (from her hands, over her head).
+const HOLD_TIME: f32 = 2.2;
+const HOLD_LIFT: f32 = 34.0;
 /// A thrown plate's flight time, and how high it arcs.
 const THROW_TIME: f32 = 0.55;
 const THROW_ARC: f32 = 28.0;
@@ -53,7 +60,7 @@ impl Plugin for HabitsPlugin {
                 hoard_coins.after(crate::behavior::seek_treadmill).before(crate::sprite_movement),
             ),
         )
-        .add_systems(Update, (fly_thrown, fly_flung, stack_piles, grey_remains, starve));
+        .add_systems(Update, (hold_plates, fly_thrown, fly_flung, stack_piles, grey_remains, starve));
     }
 }
 
@@ -148,6 +155,14 @@ impl Flung {
 struct Thrown {
     from: Vec2,
     to: Vec2,
+    t: f32,
+}
+
+/// A plate in Mochi's hands, `t` seconds since she picked it up. It stays an
+/// item like any other meanwhile, so it can be taken off her.
+#[derive(Component)]
+struct HeldBy {
+    pet: Entity,
     t: f32,
 }
 
@@ -282,10 +297,9 @@ fn plate_chores(
     rooms: Res<Rooms>,
     room_q: Query<&Room>,
     images: Res<Assets<Image>>,
-    mut rng: ResMut<CoinRng>,
     mut pets: Query<
         (Entity, &Transform, &RoomId, &VirtualPet, &PetActivity, &mut NavigationDestination, Option<&mut Chore>),
-        (Without<Travel>, Without<Plate>, Without<PlatePile>),
+        (Without<Travel>, Without<Plate>, Without<PlatePile>, Without<crate::haul::Dragging>, Without<crate::haul::GoingFor>),
     >,
     plates: FreePlates,
     mut piles: Piles,
@@ -317,6 +331,10 @@ fn plate_chores(
             continue;
         };
         if nav.0.is_some() {
+            continue;
+        }
+        if chore.carrying && smashes(pet.look) {
+            // In Mochi's hands: see `hold_plates`.
             continue;
         }
         if chore.carrying {
@@ -354,23 +372,10 @@ fn plate_chores(
             continue;
         }
         if smashes(pet.look) {
-            // Up, and away: it lands somewhere on the floor nearby.
-            let mut to = at;
-            if let Some(m) = map {
-                for _ in 0..24 {
-                    let angle = rng.range(0.0, std::f32::consts::TAU);
-                    let p = (pos + Vec2::from_angle(angle) * rng.range(30.0, 70.0)).round();
-                    if is_walkable(p, m) {
-                        to = p;
-                        break;
-                    }
-                }
-            }
-            commands
-                .entity(chore.plate)
-                .remove::<Carriable>()
-                .insert((Thrown { from: pos + HAND.truncate(), to, t: 0.0 }, Handled { rest: to }, Pickable::IGNORE));
-            commands.entity(pet_e).remove::<Chore>();
+            // Up into her hands, for a moment (see `hold_plates`).
+            info!("{} holds up a plate", pet.name);
+            commands.entity(chore.plate).insert((HeldBy { pet: pet_e, t: 0.0 }, Handled { rest: at }));
+            chore.carrying = true;
             continue;
         }
         // Pochi: onto the pile, or the start of one right here.
@@ -396,6 +401,79 @@ fn plate_chores(
                 commands.entity(pet_e).remove::<Chore>();
             }
         }
+    }
+}
+
+/// Where a plate thrown from `pos` lands: somewhere on the floor nearby.
+fn throw_target(pos: Vec2, map: Option<&Image>, rng: &mut CoinRng) -> Vec2 {
+    let Some(m) = map else {
+        return pos;
+    };
+    for _ in 0..24 {
+        let angle = rng.range(0.0, std::f32::consts::TAU);
+        let p = (pos + Vec2::from_angle(angle) * rng.range(30.0, 70.0)).round();
+        if is_walkable(p, m) {
+            return p;
+        }
+    }
+    pos
+}
+
+/// How high over Mochi's feet a plate she's held for `t` seconds is, and how
+/// far to the side it shakes: in her hands at first, then up over her head,
+/// shaking as she winds up.
+fn hold_pose(t: f32) -> Vec2 {
+    let f = (t / HOLD_TIME).clamp(0.0, 1.0);
+    let up = ((f - 0.45) / 0.45).clamp(0.0, 1.0);
+    let up = up * up * (3.0 - 2.0 * up);
+    let shake = if f > 0.75 { (t * 45.0).sin().signum() } else { 0.0 };
+    Vec2::new(shake, HAND.y + HOLD_LIFT * up)
+}
+
+/// Mochi holding a plate: it stays in her hands while she winds up, then
+/// she throws it. Taken off her first (picked up, or thrown away), it's
+/// just a plate again, and she gives up on it.
+fn hold_plates(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut rng: ResMut<CoinRng>,
+    rooms: Res<Rooms>,
+    room_q: Query<&Room>,
+    images: Res<Assets<Image>>,
+    mut plates: Query<(Entity, &mut HeldBy, &mut Transform, &mut YSort, &RoomId, Has<CarriedByCursor>), Without<VirtualPet>>,
+    pets: Query<(&Transform, &RoomId), With<VirtualPet>>,
+) {
+    let dt = time.delta_secs();
+    for (plate, mut held, mut tf, mut sort, &room, carried) in &mut plates {
+        let pet = pets.get(held.pet).ok().filter(|(_, r)| **r == room && !carried);
+        let Some((pet_tf, _)) = pet else {
+            // Snatched, thrown away, or she's gone: it's left where it is.
+            commands.entity(plate).try_remove::<(HeldBy, Handled)>();
+            commands.entity(held.pet).try_remove::<Chore>();
+            *sort = YSort::default();
+            continue;
+        };
+        held.t += dt;
+        let feet = pet_tf.translation.truncate();
+        let pose = hold_pose(held.t);
+        let at = feet + pose;
+        tf.translation.x = at.x;
+        tf.translation.y = at.y;
+        // Drawn over her, as if it stood where she does.
+        sort.bias = crate::depth::sort_z(feet.y) - crate::depth::sort_z(at.y) + crate::depth::OVER * 2.0;
+        if held.t < HOLD_TIME {
+            continue;
+        }
+        // Up, and away: it lands somewhere on the floor nearby.
+        info!("Mochi throws a plate");
+        let map = rooms.by_id.get(&room).and_then(|e| room_q.get(*e).ok()).and_then(|r| images.get(&r.collision));
+        let to = throw_target(feet, map, &mut rng);
+        commands
+            .entity(plate)
+            .remove::<(Carriable, HeldBy)>()
+            .insert((Thrown { from: at, to, t: 0.0 }, Handled { rest: to }, Pickable::IGNORE));
+        *sort = YSort::default();
+        commands.entity(held.pet).try_remove::<Chore>();
     }
 }
 
@@ -572,7 +650,7 @@ fn hoard_coins(
     rooms: Res<Rooms>,
     mut pets: Query<
         (Entity, &Transform, &RoomId, &mut VirtualPet, &PetActivity, &mut NavigationDestination, Option<&Fetching>),
-        (Without<Travel>, Without<Chore>),
+        (Without<Travel>, Without<Chore>, Without<crate::haul::GoingFor>),
     >,
     coins: Query<(Entity, &Coin, &RoomId)>,
 ) {

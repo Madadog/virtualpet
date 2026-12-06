@@ -36,6 +36,7 @@ mod fx;
 mod gear;
 mod gold;
 mod habits;
+mod haul;
 mod feeder;
 mod layout;
 mod moods;
@@ -105,7 +106,7 @@ fn main() {
         shop::ShopPlugin,
         petcard::PetCardPlugin,
     ))
-    .add_plugins((tower::TowerPlugin, equip::EquipPlugin, travel::TravelPlugin, habits::HabitsPlugin, DepthPlugin, fx::FxPlugin, moods::MoodsPlugin, feeder::FeederPlugin, preview::PreviewPlugin))
+    .add_plugins((tower::TowerPlugin, equip::EquipPlugin, travel::TravelPlugin, habits::HabitsPlugin, DepthPlugin, fx::FxPlugin, moods::MoodsPlugin, feeder::FeederPlugin, preview::PreviewPlugin, haul::HaulPlugin))
     .insert_resource(ClearColor(Color::srgb(0.9, 0.9, 0.9)))
     .insert_resource(Cursor {
         carrying: None,
@@ -935,6 +936,104 @@ fn scenario(name: &str) -> Vec<Action> {
         // Habits: Pochi piles empty plates; Mochi throws hers (one shard is
         // swept up), pockets coins while the camera's away, and drops them
         // when she dies, leaving her remains.
+        // Mochi and remains: coming into a room with some in it (again and
+        // again, as it's one time in five), she takes hold of them and drags
+        // them about, through doors too; take them off her and she's put out.
+        "haul" => vec![
+            Action::WaitReady,
+            Action::UnlockAll,
+            Action::GiveItem(Item::Remains(PetLook::Girl, 3)),
+            Action::Focus(ROOM_HOME),
+            Action::Wait(40),
+            Action::SelectSlot(3),
+            Action::CursorTo(ROOM_HOME, Vec2::new(-40.0, -60.0)),
+            Action::Wait(2),
+            Action::Click,
+            Action::SelectSlot(0),
+            Action::CursorToScreen(Vec2::new(620.0, 60.0)),
+            Action::PutPet("Mochi", ROOM_OUTSIDE, Vec2::new(30.0, -60.0)),
+            Action::Wait(2),
+            Action::PutPet("Mochi", ROOM_HOME, Vec2::new(30.0, -70.0)),
+            Action::Wait(25),
+            Action::PutPet("Mochi", ROOM_OUTSIDE, Vec2::new(30.0, -60.0)),
+            Action::Wait(2),
+            Action::PutPet("Mochi", ROOM_HOME, Vec2::new(30.0, -70.0)),
+            Action::Wait(25),
+            Action::PutPet("Mochi", ROOM_OUTSIDE, Vec2::new(30.0, -60.0)),
+            Action::Wait(2),
+            Action::PutPet("Mochi", ROOM_HOME, Vec2::new(30.0, -70.0)),
+            Action::Wait(25),
+            Action::PutPet("Mochi", ROOM_OUTSIDE, Vec2::new(30.0, -60.0)),
+            Action::Wait(2),
+            Action::PutPet("Mochi", ROOM_HOME, Vec2::new(30.0, -70.0)),
+            Action::Wait(25),
+            Action::PutPet("Mochi", ROOM_OUTSIDE, Vec2::new(30.0, -60.0)),
+            Action::Wait(2),
+            Action::PutPet("Mochi", ROOM_HOME, Vec2::new(30.0, -70.0)),
+            Action::Wait(25),
+            Action::PutPet("Mochi", ROOM_OUTSIDE, Vec2::new(30.0, -60.0)),
+            Action::Wait(2),
+            Action::PutPet("Mochi", ROOM_HOME, Vec2::new(30.0, -70.0)),
+            Action::Wait(25),
+            Action::PutPet("Mochi", ROOM_OUTSIDE, Vec2::new(30.0, -60.0)),
+            Action::Wait(2),
+            Action::PutPet("Mochi", ROOM_HOME, Vec2::new(30.0, -70.0)),
+            Action::Wait(25),
+            Action::PutPet("Mochi", ROOM_OUTSIDE, Vec2::new(30.0, -60.0)),
+            Action::Wait(2),
+            Action::PutPet("Mochi", ROOM_HOME, Vec2::new(30.0, -70.0)),
+            Action::Wait(25),
+            Action::Shot("01_dragging"),
+            Action::Wait(100),
+            Action::Shot("02_trailing"),
+            Action::PutPet("Mochi", ROOM_OUTSIDE, Vec2::new(30.0, -60.0)),
+            Action::Focus(ROOM_OUTSIDE),
+            Action::Wait(30),
+            Action::Shot("03_brought_along"),
+            Action::CursorToItemIn(ROOM_OUTSIDE, CarriableKind::Remains, Vec2::new(0.0, 4.0)),
+            Action::Wait(1),
+            Action::MouseDown,
+            Action::Wait(3),
+            Action::CursorTo(ROOM_OUTSIDE, Vec2::new(-80.0, -70.0)),
+            Action::Wait(4),
+            Action::MouseUp,
+            Action::CursorToScreen(Vec2::new(620.0, 60.0)),
+            Action::Wait(20),
+            Action::Shot("04_taken_away"),
+            Action::Exit,
+        ],
+        // Mochi holds a plate up before she throws it: grab it off her
+        // meanwhile and she gives up on it.
+        "snatch" => vec![
+            Action::WaitReady,
+            Action::UnlockAll,
+            Action::GiveItem(Item::Plate),
+            Action::PutPet("Mochi", ROOM_OUTSIDE, Vec2::new(30.0, -60.0)),
+            Action::Focus(ROOM_OUTSIDE),
+            Action::Wait(40),
+            Action::SelectSlot(3),
+            Action::CursorTo(ROOM_OUTSIDE, Vec2::new(-70.0, -75.0)),
+            Action::Wait(2),
+            Action::Click,
+            Action::SelectSlot(0),
+            Action::CursorToScreen(Vec2::new(620.0, 60.0)),
+            Action::Wait(34),
+            // Snatched while it's still in her hands.
+            Action::CursorToItemIn(ROOM_OUTSIDE, CarriableKind::Plate, Vec2::new(0.0, 4.0)),
+            Action::Wait(1),
+            Action::MouseDown,
+            Action::Wait(1),
+            Action::Shot("02_grabbed"),
+            Action::Wait(3),
+            Action::CursorTo(ROOM_OUTSIDE, Vec2::new(60.0, -50.0)),
+            Action::Wait(6),
+            Action::Shot("03_snatched"),
+            Action::MouseUp,
+            Action::CursorToScreen(Vec2::new(620.0, 60.0)),
+            Action::Wait(80),
+            Action::Shot("04_left_alone"),
+            Action::Exit,
+        ],
         "habits" => vec![
             Action::WaitReady,
             Action::UnlockAll,
@@ -978,7 +1077,10 @@ fn scenario(name: &str) -> Vec<Action> {
             Action::SelectSlot(0),
             Action::Wait(40),
             Action::Shot("04_mochi_fetching"),
-            Action::Wait(52),
+            Action::Wait(26),
+            // She shows it off a while before she throws it.
+            Action::Shot("05_throw"),
+            Action::Wait(160),
             Action::Shot("05_thrown"),
             Action::Wait(60),
             Action::Shot("06_shards"),

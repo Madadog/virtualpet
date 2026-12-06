@@ -7,7 +7,9 @@
 //!   a few seconds out there and she's miserable.
 //! - **Remains** upset the pets who see them: a pet loses half its happiness
 //!   for each set it comes across. Tama takes it hardest and loses all of
-//!   it, Biscuit doesn't mind his own, and Mochi doesn't mind at all.
+//!   it, Biscuit doesn't mind his own, and Mochi doesn't mind at all: she
+//!   drags them about (see [`crate::haul`]), and wanders off to other rooms
+//!   three times as often while she does.
 //! - **Tama** is particular about hats. The first one she's given makes her
 //!   as happy as can be, and it's hers from then on: take it off or swap it
 //!   and her happiness drops to nothing until she has it back (and getting it
@@ -34,8 +36,10 @@ use crate::virtualpet::{PetLook, STAT_MAX, VirtualPet};
 const WANDER_WAIT: (f32, f32) = (5.0, 14.0);
 /// How far (px) a stroll round the room goes, at least and at most.
 const STROLL: (f32, f32) = (20.0, 70.0);
-/// One wander in this many is over to another room.
+/// One wander in this many is over to another room; three in this many for
+/// Mochi dragging remains about (see [`crate::haul`]).
 const VENTURE_ODDS: u32 = 5;
+const DRAGGING_VENTURES: u32 = 3;
 /// Happiness a pet gains per second outside.
 const OUTSIDE_JOY: f32 = 0.5;
 /// How long Pochi lasts outside before it gets to her, and how fast she
@@ -234,12 +238,13 @@ fn wander(
         Has<Travel>,
         Has<HeadingIn>,
         Has<Sulking>,
+        Has<crate::haul::Dragging>,
     )>,
     mut waits: Local<HashMap<Entity, f32>>,
 ) {
     let dt = time.delta_secs();
     waits.retain(|e, _| pets.contains(*e));
-    for (entity, tf, &room, pet, activity, mut nav, travelling, heading, sulking) in &mut pets {
+    for (entity, tf, &room, pet, activity, mut nav, travelling, heading, sulking, dragging) in &mut pets {
         let busy = nav.0.is_some()
             || travelling
             || heading
@@ -260,7 +265,8 @@ fn wander(
         }
         *wait = rng.range(WANDER_WAIT);
         let pos = tf.translation.truncate();
-        if rng.below(VENTURE_ODDS) == 0 && venture(&mut commands, &mut rng, &ways, entity, &mut nav, room, pet.look) {
+        let ventures = if dragging { DRAGGING_VENTURES } else { 1 };
+        if rng.below(VENTURE_ODDS) < ventures && venture(&mut commands, &mut rng, &ways, entity, &mut nav, room, pet.look) {
             continue;
         }
         // A stroll.
