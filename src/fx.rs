@@ -1,6 +1,7 @@
 //! Fighting eye candy: white slashes over the ground a melee weapon covers,
-//! sparks and bits where shots land, and rockets' explosions, which leave a
-//! scorch mark on the floor that fades.
+//! sparks and bits where shots land, rockets' explosions, which leave a
+//! scorch mark on the floor that fades, and enemies breaking apart as they
+//! die.
 //!
 //! The art is drawn here, in code, when the game starts ([`FxArt`]).
 //! Everything is spawned in a room, in room-local space.
@@ -30,12 +31,18 @@ const BOOM_TIME: f32 = 0.4;
 const SCORCH_TIME: f32 = 12.0;
 /// Bits fall at this rate, px/s².
 const BIT_GRAVITY: f32 = 260.0;
+/// A dead enemy's pieces: about this many, flying apart this fast (px/s),
+/// lying on the floor a while, then fading.
+const PIECES: f32 = 36.0;
+const PIECE_SPEED: f32 = 70.0;
+const PIECE_LIFE: f32 = 1.4;
+const PIECE_FADE: f32 = 0.5;
 
 pub struct FxPlugin;
 
 impl Plugin for FxPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, make_art).add_systems(Update, (animate_fx, fly_bits));
+        app.add_systems(Startup, make_art).add_systems(Update, (animate_fx, fly_bits, fly_pieces));
     }
 }
 
@@ -86,6 +93,18 @@ struct Bit {
     age: f32,
     life: f32,
     /// Where it falls to (room-local `y`): the floor under where it started.
+    floor: f32,
+}
+
+/// A square piece of something broken up, flying, falling, and coming to
+/// rest on the floor.
+#[derive(Component)]
+struct Piece {
+    vel: Vec2,
+    spin: f32,
+    age: f32,
+    life: f32,
+    /// Where it lands (room-local `y`).
     floor: f32,
 }
 
@@ -443,9 +462,97 @@ fn fly_bits(mut commands: Commands, time: Res<Time>, mut bits: Query<(Entity, &m
     }
 }
 
+/// The cells (in px of art `size`) a sprite breaks into: about [`PIECES`]
+/// squares, the last ones in a row or column cut short.
+fn cells(size: Vec2) -> Vec<Rect> {
+    let side = (size.x * size.y / PIECES).sqrt().round().max(3.0);
+    let mut out = Vec::new();
+    let mut y = 0.0;
+    while y < size.y {
+        let mut x = 0.0;
+        while x < size.x {
+            out.push(Rect::new(x, y, (x + side).min(size.x), (y + side).min(size.y)));
+            x += side;
+        }
+        y += side;
+    }
+    out
+}
+
+/// A sprite breaking apart where it stands: its art (`size` px, drawn with
+/// `anchor`, maybe flipped) cut into squares that burst outwards from its
+/// middle, fall to the floor under `at` (room-local, `z` kept), and fade.
+#[allow(clippy::too_many_arguments)]
+pub fn shatter(commands: &mut Commands, room: Entity, image: Handle<Image>, size: Vec2, anchor: Vec2, flip_x: bool, at: Vec3, seed: u32) {
+    // Its art's top-left corner, from `at`.
+    let corner = Vec2::new(-size.x * (0.5 + anchor.x), size.y * (0.5 - anchor.y));
+    let middle = corner + Vec2::new(size.x, -size.y) / 2.0;
+    for (i, cell) in cells(size).into_iter().enumerate() {
+        let i = i as u32;
+        let mut off = corner + Vec2::new(cell.center().x, -cell.center().y);
+        if flip_x {
+            off.x = -off.x;
+        }
+        let out = (off - Vec2::new(if flip_x { -middle.x } else { middle.x }, middle.y)).try_normalize().unwrap_or(Vec2::Y);
+        let fast = PIECE_SPEED * (0.4 + noise(i, 11, seed));
+        let vel = out * fast + Vec2::new((noise(i, 5, seed) - 0.5) * 30.0, 40.0 + noise(i, 9, seed) * 50.0);
+        commands.spawn((
+            Sprite { image: image.clone(), rect: Some(cell), flip_x, ..default() },
+            Transform::from_translation((at.truncate() + off).extend(at.z)),
+            Pickable::IGNORE,
+            Piece {
+                vel,
+                spin: (noise(i, 13, seed) - 0.5) * 14.0,
+                age: 0.0,
+                life: PIECE_LIFE * (0.8 + noise(i, 17, seed) * 0.4),
+                // Scattered a little in depth, so they don't land in a line.
+                floor: at.y + (noise(i, 19, seed) - 0.5) * 8.0,
+            },
+            ChildOf(room),
+        ));
+    }
+}
+
+fn fly_pieces(mut commands: Commands, time: Res<Time>, mut pieces: Query<(Entity, &mut Piece, &mut Transform, &mut Sprite)>) {
+    let dt = time.delta_secs();
+    for (e, mut piece, mut tf, mut sprite) in &mut pieces {
+        piece.age += dt;
+        if piece.age >= piece.life {
+            commands.entity(e).try_despawn();
+            continue;
+        }
+        if piece.vel != Vec2::ZERO {
+            piece.vel.y -= BIT_GRAVITY * dt;
+            let mut at = tf.translation.truncate() + piece.vel * dt;
+            if at.y < piece.floor && piece.vel.y < 0.0 {
+                // A little bounce, then it lies there.
+                at.y = piece.floor;
+                piece.vel = if piece.vel.y < -60.0 { Vec2::new(piece.vel.x * 0.4, -piece.vel.y * 0.3) } else { Vec2::ZERO };
+                piece.spin *= 0.3;
+            }
+            tf.translation.x = at.x;
+            tf.translation.y = at.y;
+            tf.rotate_z(piece.spin * dt);
+        }
+        let left = piece.life - piece.age;
+        sprite.color.set_alpha((left / PIECE_FADE).min(1.0));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sprite_breaks_into_cells_that_cover_it() {
+        for size in [Vec2::new(22.0, 50.0), Vec2::new(18.0, 88.0), Vec2::new(28.0, 10.0)] {
+            let cells = cells(size);
+            assert!((20..=60).contains(&cells.len()), "{size}: {}", cells.len());
+            let area: f32 = cells.iter().map(|c| c.width() * c.height()).sum();
+            assert_eq!(area, size.x * size.y);
+            assert!(cells.iter().all(|c| c.max.x <= size.x && c.max.y <= size.y));
+        }
+    }
 
     #[test]
     fn noise_is_steady_and_in_range() {

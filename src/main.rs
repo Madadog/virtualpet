@@ -461,6 +461,37 @@ fn scenario(name: &str) -> Vec<Action> {
             steps.push(Action::Exit);
             steps
         }
+        "shatter" => {
+            // Enemies break apart as they die: a shadow floor, caught close
+            // together.
+            use gear::{Gear, GearKind as K};
+            let mut steps = vec![
+                Action::WaitReady,
+                Action::Wait(40),
+                Action::UnlockAll,
+                Action::OpenFloors(6),
+                Action::Wear("Pochi", Gear::new(K::Sword, 3)),
+                Action::PetLevel("Pochi", 12),
+                Action::Focus(ROOM_HOME),
+                Action::Wait(30),
+                Action::CursorToPet("Pochi", Vec2::new(0.0, 12.0)),
+                Action::Wait(2),
+                Action::Click,
+                Action::Wait(4),
+                Action::Focus(tower::ROOM_HALL2),
+                Action::Wait(30),
+                Action::CursorToDoor(tower::ROOM_HALL2, floor(1)),
+                Action::Wait(2),
+                Action::Click,
+                Action::WaitInTower,
+                Action::Wait(40),
+            ];
+            for i in 0..16 {
+                steps.extend([Action::Wait(5), Action::Shot(["sh_a", "sh_b", "sh_c", "sh_d", "sh_e", "sh_f", "sh_g", "sh_h", "sh_i", "sh_j", "sh_k", "sh_l", "sh_m", "sh_n", "sh_o", "sh_p"][i])]);
+            }
+            steps.push(Action::Exit);
+            steps
+        }
         "gear3" => {
             use gear::{Gear, GearKind as K};
             let g = |kind, tier| Gear::new(kind, tier);

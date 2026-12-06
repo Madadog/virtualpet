@@ -1337,7 +1337,7 @@ fn settle_fights(
     children: Query<&Children>,
     indicators: Query<(), With<SelectionIndicator>>,
     mut pets: Query<(&GlobalTransform, &RoomId, &mut VirtualPet, &BaseTint)>,
-    enemies: Query<(Entity, &GlobalTransform, &Enemy)>,
+    enemies: Query<(Entity, &GlobalTransform, &Enemy, &Transform, &Sprite, &Anchor, &ChildOf)>,
     mut inv: ResMut<Inventory>,
     mut rng: Local<Rng>,
     mut coin_rng: ResMut<crate::gold::CoinRng>,
@@ -1350,12 +1350,16 @@ fn settle_fights(
     let Ok((pet_tf, &room, mut pet, tint)) = pets.get_mut(occupant) else {
         return;
     };
-    for (entity, global, enemy) in &enemies {
+    for (entity, global, enemy, tf, sprite, anchor, parent) in &enemies {
         if enemy.hp > 0.0 {
             continue;
         }
         let at = global.translation().truncate();
         burst(&mut reset.commands, &coin_art, at + Vec2::new(0.0, enemy.kind.height() / 2.0), 0.45);
+        // It breaks apart where it stood (as it looks right now, unlit).
+        let seed = entity.index().index();
+        let image = sprite.image.clone();
+        crate::fx::shatter(&mut reset.commands, parent.parent(), image, enemy.kind.size(), anchor.0, sprite.flip_x, tf.translation, seed);
         reset.commands.entity(entity).despawn();
         // Now and then it drops gear (more often for a pet in a bucket hat).
         let chance = enemy.kind.loot_chance() * (1.0 + pet.gear.perk(Perk::Loot));
