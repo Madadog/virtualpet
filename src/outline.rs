@@ -55,9 +55,10 @@ pub struct Outline(pub Color);
 #[derive(Component)]
 pub struct OutlineSprite;
 
-/// Outline images by the image they outline.
+/// Outline images by the image they outline, and the part of it drawn (a
+/// sprite sheet's cell, from [`Sprite::rect`]).
 #[derive(Resource, Default)]
-struct OutlineCache(HashMap<AssetId<Image>, Handle<Image>>);
+struct OutlineCache(HashMap<(AssetId<Image>, Option<URect>), Handle<Image>>);
 
 /// Asks picking to track hover on pets and items (it only does so for
 /// entities carrying [`Hovered`]).
@@ -141,13 +142,19 @@ fn sync_outlines(
         let Some(source) = images.get(id) else {
             continue; // not loaded yet
         };
-        let size = source.size_f32();
-        let handle = match cache.0.get(&id) {
+        // Only the part of the image the sprite draws, or a sheet's other
+        // cells get outlined beside it.
+        let region = sprite.rect.map(|r| r.as_urect());
+        let full = URect::from_corners(UVec2::ZERO, source.size());
+        let part = region.map_or(full, |r| r.intersect(full));
+        let size = part.size().as_vec2();
+        let key = (id, region);
+        let handle = match cache.0.get(&key) {
             Some(h) => h.clone(),
             None => {
-                let image = outline_image(source);
+                let image = outline_region(source, part);
                 let handle = images.add(image);
-                cache.0.insert(id, handle.clone());
+                cache.0.insert(key, handle.clone());
                 handle
             }
         };
@@ -197,16 +204,25 @@ fn padded_anchor(anchor: Vec2, size: Vec2) -> Vec2 {
     ((anchor + 0.5) * size + 1.0) / (size + 2.0) - 0.5
 }
 
-/// White, 1px-padded outline of `source`'s outer silhouette: empty pixels that
-/// can reach the border through empty pixels, and touch a solid one.
-pub fn outline_image(source: &Image) -> Image {
-    let (w, h) = (source.width() as i32, source.height() as i32);
+/// The whole of `source` outlined (see [`outline_region`]).
+#[cfg(test)]
+fn outline_image(source: &Image) -> Image {
+    outline_region(source, URect::from_corners(UVec2::ZERO, source.size()))
+}
+
+/// White, 1px-padded outline of the outer silhouette of `part` of `source`
+/// (a sprite sheet's cell, or all of it): empty pixels that can reach the
+/// border through empty pixels, and touch a solid one.
+fn outline_region(source: &Image, part: URect) -> Image {
+    let (w, h) = (part.width() as i32, part.height() as i32);
     let solid = |x: i32, y: i32| {
         x >= 0
             && y >= 0
             && x < w
             && y < h
-            && source.get_color_at(x as u32, y as u32).is_ok_and(|c| c.alpha() > ALPHA_CUTOFF)
+            && source
+                .get_color_at(part.min.x + x as u32, part.min.y + y as u32)
+                .is_ok_and(|c| c.alpha() > ALPHA_CUTOFF)
     };
     let (ow, oh) = (w + 2, h + 2);
     // Flood the empty space from the padding's corner (always empty).
@@ -300,6 +316,15 @@ mod tests {
         // Padded centre (2,2) is the hole.
         assert!(!solid_pixels(&out).contains(&(2, 2)), "hole was outlined");
         assert_eq!(solid_pixels(&out).len(), 12, "outer ring should be 3 per side");
+    }
+
+    #[test]
+    fn a_sheet_cell_is_outlined_alone() {
+        // Two 3x3 cells side by side, a dot in the middle of each.
+        let sheet = image(6, 3, &[(1, 1), (4, 1)]);
+        let cell = outline_region(&sheet, URect::new(3, 0, 6, 3));
+        assert_eq!((cell.width(), cell.height()), (5, 5), "one cell, padded");
+        assert_eq!(solid_pixels(&cell), vec![(2, 1), (1, 2), (3, 2), (2, 3)], "only its own dot");
     }
 
     #[test]

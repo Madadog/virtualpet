@@ -850,6 +850,18 @@ fn scenario(name: &str) -> Vec<Action> {
             Action::Shot("52_holding_plate"),
             Action::MouseUp,
             Action::Wait(5),
+            // Gear on the floor comes from a sheet of gear: only its own
+            // piece gets outlined.
+            Action::GiveItem(Item::Gear(gear::Gear::new(gear::GearKind::Sword, 5))),
+            Action::SelectSlot(3),
+            Action::CursorTo(ROOM_HOME, Vec2::new(40.0, -65.0)),
+            Action::Wait(2),
+            Action::Click,
+            Action::SelectSlot(0),
+            Action::Wait(10),
+            Action::CursorToItem(CarriableKind::Gear, Vec2::new(0.0, 3.0)),
+            Action::Wait(4),
+            Action::Shot("53_hover_gear"),
             Action::Exit,
         ],
         // Right-click travel: Pochi walks from home through the hall to the
