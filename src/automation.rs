@@ -154,6 +154,8 @@ pub enum Action {
     CursorToButton(&'static str),
     /// Turn pixel-perfect drawing on or off.
     PixelPerfect(bool),
+    /// Turn whole-step zoom on or off.
+    WholeZoom(bool),
     /// Draw the UI at this scale.
     UiScale(f32),
     /// Quit the app (ends the scenario run).
@@ -497,6 +499,10 @@ fn run_scenario(
         }
         Action::PixelPerfect(on) => {
             world.settings.pixel_perfect = on;
+            true
+        }
+        Action::WholeZoom(on) => {
+            world.settings.whole_zoom = on;
             true
         }
         Action::UiScale(scale) => {

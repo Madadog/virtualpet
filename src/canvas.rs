@@ -1,11 +1,11 @@
 //! Pixel-perfect drawing, when the setting's on (see [`crate::settings`]).
 //!
 //! The world is drawn by a second camera into a small canvas image, one
-//! canvas pixel to one pixel of art, and that canvas is blown up a whole
-//! number of times to fill the window. Every pixel of art comes out the same
-//! size and square, and anything rotated or between pixels snaps to the
-//! art's grid. The UI is drawn straight to the window, over the canvas, at
-//! the window's own resolution.
+//! canvas pixel to one pixel of art, and that canvas is blown up to fill the
+//! window. It's meant to look like a filter over the ordinary view: the same
+//! zoom, the same framing, only anything rotated or between pixels snaps to
+//! the art's grid. The UI is drawn straight to the window, over the canvas,
+//! at the window's own resolution.
 //!
 //! Three cameras:
 //! - the world camera (with [`CameraController`]), which everything else
@@ -17,11 +17,13 @@
 //! - the present camera, drawing the canvas (shifted by what the rounding
 //!   took off) and then the UI.
 //!
-//! Zoomed in, the world camera's zoom is held to whole magnifications while
-//! the setting's on (it still glides between them underneath, see
-//! [`SmoothScale`]). Zoomed out past one to one (the overview), there's no
-//! whole magnification: the canvas is window-sized and drawn at the camera's
-//! zoom.
+//! Zoomed in, the canvas is blown up by the camera's own zoom, which may not
+//! be whole: then some pixels of art come out a window pixel bigger than
+//! others. With whole-step zoom also on, the world camera's zoom is held to
+//! whole magnifications instead (it still glides between them underneath,
+//! see [`SmoothScale`]), so every pixel comes out the same size. Zoomed out
+//! past one to one (the overview), there's no magnification: the canvas is
+//! window-sized and drawn at the camera's zoom.
 
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{CameraOutputMode, ImageRenderTarget, RenderTarget};
@@ -109,15 +111,16 @@ pub fn magnification(scale: f32) -> u32 {
     if scale >= 1.0 { 1 } else { (1.0 / scale).round().max(1.0) as u32 }
 }
 
-/// The canvas size for a `window` at magnification `n`: enough to cover it,
+/// The canvas size for a `window` at magnification `m`: enough to cover it,
 /// a pixel spare all round for the shift, and even, so its middle falls
 /// between pixels like the window's.
-pub fn canvas_size(window: UVec2, n: u32) -> UVec2 {
-    let cover = (window + UVec2::splat(n - 1)) / n;
+pub fn canvas_size(window: UVec2, m: f32) -> UVec2 {
+    // A hair off, so a whole magnification doesn't round up a pixel.
+    let cover = (window.as_vec2() / m - 1e-3).ceil().as_uvec2();
     (cover + UVec2::splat(2)).map(|v| v.div_ceil(2) * 2)
 }
 
-/// With the setting on, holds the world camera's zoom to a whole
+/// With whole-step zoom on, holds the world camera's zoom to a whole
 /// magnification for the frame (keeping the gliding one aside).
 fn hold_whole_zoom(
     mut commands: Commands,
@@ -126,7 +129,7 @@ fn hold_whole_zoom(
 ) {
     for (e, mut tf, smooth) in &mut cam {
         let scale = tf.scale.x;
-        if !settings.pixel_perfect {
+        if !(settings.pixel_perfect && settings.whole_zoom) {
             if smooth.is_some() {
                 commands.entity(e).remove::<SmoothScale>();
             }
@@ -185,9 +188,20 @@ fn follow(
         return;
     };
     let scale = world_tf.scale.x;
-    let n = magnification(scale);
+    // How many window pixels a canvas pixel covers: the camera's own zoom,
+    // or (with whole-step zoom, which has held it there) a whole number.
+    let whole = settings.whole_zoom;
+    let m = if scale >= 1.0 {
+        1.0
+    } else if whole {
+        magnification(scale) as f32
+    } else {
+        1.0 / scale
+    };
     let win = window.physical_size();
-    let size = canvas_size(win, n);
+    // Sized for the whole magnification below, so it isn't resized every
+    // frame the zoom glides (a bigger canvas just spills off the window).
+    let size = canvas_size(win, m.floor().max(1.0));
     if let Some(image) = images.get(&canvas.0)
         && image.size() != size
         && let Some(mut image) = images.get_mut(&canvas.0)
@@ -202,12 +216,15 @@ fn follow(
     };
     cam_tf.translation = snapped.extend(world_tf.translation.z);
     cam_tf.scale = Vec3::new(canvas_scale, canvas_scale, 1.0);
-    // What rounding took off, in window pixels (whole ones, so the canvas's
-    // pixels stay on the window's).
-    let shift = ((snapped - world_tf.translation.truncate()) / scale).round();
-    let shown = size.as_vec2() * n as f32;
-    // A window an odd number of pixels across has its middle in a pixel.
-    let odd = (win % 2).as_vec2() * 0.5;
+    // What rounding took off, in window pixels: exactly, so the view lines up
+    // with the ordinary one; or with whole-step zoom, whole ones, so the
+    // canvas's pixels stay on the window's.
+    let shift = (snapped - world_tf.translation.truncate()) / scale;
+    let shift = if whole { shift.round() } else { shift };
+    let shown = size.as_vec2() * m;
+    // A window an odd number of pixels across has its middle in a pixel
+    // (which only matters keeping to the window's pixels).
+    let odd = if whole { (win % 2).as_vec2() * 0.5 } else { Vec2::ZERO };
     sprite.custom_size = Some(shown / window.scale_factor());
     sprite_tf.translation = ((shift + odd) / window.scale_factor()).extend(0.0);
 }
@@ -228,9 +245,10 @@ mod tests {
 
     #[test]
     fn the_canvas_covers_the_window_and_is_even() {
-        for (win, n) in [(UVec2::new(640, 480), 2), (UVec2::new(641, 479), 3), (UVec2::new(800, 600), 4), (UVec2::new(640, 480), 1)] {
-            let size = canvas_size(win, n);
-            assert!(size.x * n >= win.x + 2 * n && size.y * n >= win.y + 2 * n, "{win} {n}: {size}");
+        for (win, m) in [(UVec2::new(640, 480), 2.0), (UVec2::new(641, 479), 3.0), (UVec2::new(800, 600), 4.0), (UVec2::new(640, 480), 1.0), (UVec2::new(640, 480), 2.7)] {
+            let size = canvas_size(win, m);
+            let shown = size.as_vec2() * m;
+            assert!(shown.x >= win.x as f32 + 2.0 * m && shown.y >= win.y as f32 + 2.0 * m, "{win} {m}: {size}");
             assert_eq!(size % 2, UVec2::ZERO);
         }
     }

@@ -1,6 +1,7 @@
 //! The player's settings (see the menus' Settings screen in
 //! [`crate::menu`]): how big the UI is drawn, and whether the world is drawn
-//! pixel-perfect (see [`crate::canvas`]). Kept in `saves/settings.ron`, apart
+//! pixel-perfect, and if so whether zoom keeps to whole steps (see
+//! [`crate::canvas`]). Kept in `saves/settings.ron`, apart
 //! from the save slots.
 
 use std::fs;
@@ -22,6 +23,11 @@ pub struct Settings {
     /// fill the window: every pixel of art comes out the same size, square.
     #[serde(default)]
     pub pixel_perfect: bool,
+    /// With [`Self::pixel_perfect`] on, hold the zoom to whole
+    /// magnifications so every pixel of art is the same size (otherwise the
+    /// zoom glides as ever and the pixels are only as even as it allows).
+    #[serde(default)]
+    pub whole_zoom: bool,
 }
 
 fn one() -> f32 {
@@ -30,7 +36,7 @@ fn one() -> f32 {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { ui_scale: 1.0, pixel_perfect: false }
+        Self { ui_scale: 1.0, pixel_perfect: false, whole_zoom: false }
     }
 }
 
@@ -112,7 +118,7 @@ mod tests {
 
     #[test]
     fn settings_round_trip_and_old_files_still_read() {
-        let s = Settings { ui_scale: 1.5, pixel_perfect: true };
+        let s = Settings { ui_scale: 1.5, pixel_perfect: true, whole_zoom: true };
         let text = ron::to_string(&s).unwrap();
         assert_eq!(ron::from_str::<Settings>(&text).unwrap(), s);
         assert_eq!(ron::from_str::<Settings>("()").unwrap(), Settings::default());

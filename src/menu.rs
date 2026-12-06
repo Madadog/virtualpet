@@ -114,6 +114,7 @@ enum Do {
     NewGame(u8),
     UiScale(bool),
     PixelPerfect,
+    WholeZoom,
     ToTitle,
     Quit,
 }
@@ -245,6 +246,10 @@ fn on_click(
         }
         Do::PixelPerfect => {
             settings.pixel_perfect = !settings.pixel_perfect;
+            settings.write();
+        }
+        Do::WholeZoom => {
+            settings.whole_zoom = !settings.whole_zoom;
             settings.write();
         }
         Do::ToTitle => {
@@ -405,7 +410,15 @@ fn build_menu(
             let pixel = format!("Pixel-perfect: {}", if settings.pixel_perfect { "on" } else { "off" });
             spawn_button(&mut commands, panel, text(&pixel, 16.0, TEXT), "Pixel-perfect", Do::PixelPerfect, true, BUTTON_WIDTH);
             commands.spawn((
-                text("Draws the world at its own pixels,\nthen blows it up whole: zoom goes\nin whole steps", 16.0, FAINT),
+                text("Draws the world at its own pixels,\nthen blows them up to fit", 16.0, FAINT),
+                ChildOf(panel),
+            ));
+            // Only means anything with the pixels on.
+            let pixels = settings.pixel_perfect;
+            let whole = format!("Whole-step zoom: {}", if settings.whole_zoom { "on" } else { "off" });
+            spawn_button(&mut commands, panel, text(&whole, 16.0, if pixels { TEXT } else { FAINT }), "Whole-step zoom", Do::WholeZoom, pixels, BUTTON_WIDTH);
+            commands.spawn((
+                text("Zooms in whole steps, so every\npixel comes out the same size", 16.0, FAINT),
                 ChildOf(panel),
             ));
             spawn_button(&mut commands, panel, text("Back", 16.0, TEXT), "Back", Do::Back, true, BUTTON_WIDTH);

@@ -1060,30 +1060,42 @@ fn scenario(name: &str) -> Vec<Action> {
             Action::Shot("m15_loaded"),
             Action::Exit,
         ],
-        // Pixel-perfect drawing against the usual, at 2x and at 3x (scrolled in
-        // a notch), and with the room glimpsed mid-glide.
-        "pixel" => vec![
-            Action::WaitReady,
-            Action::UnlockAll,
-            Action::Focus(ROOM_HOME),
-            Action::Wait(60),
-            Action::Shot("p01_off"),
-            Action::PixelPerfect(true),
-            Action::Wait(5),
-            Action::Shot("p02_on"),
-            Action::CursorToScreen(Vec2::new(320.0, 260.0)),
-            Action::Scroll(1.0),
-            Action::Wait(60),
-            Action::Shot("p04_on_3x"),
-            Action::PixelPerfect(false),
-            Action::Wait(5),
-            Action::Shot("p03_off_3x"),
-            Action::PixelPerfect(true),
-            Action::Focus(ROOM_GYM),
-            Action::Wait(4),
-            Action::Shot("p05_gliding"),
-            Action::Exit,
-        ],
+        // Pixel-perfect drawing against the usual: at 2x, at a zoom between
+        // whole steps (which it should keep, framed the same), with whole-step
+        // zoom holding that to 3x, and with the room glimpsed mid-glide.
+        "pixel" => {
+            let mut steps = vec![
+                Action::WaitReady,
+                Action::UnlockAll,
+                Action::Focus(ROOM_HOME),
+                Action::Wait(60),
+                Action::Shot("p01_off"),
+                Action::PixelPerfect(true),
+                Action::Wait(5),
+                Action::Shot("p02_on"),
+            ];
+            // A few frames' worth of zooming in by key, to land between steps.
+            for _ in 0..12 {
+                steps.extend([Action::Key(KeyCode::Equal), Action::Wait(1)]);
+            }
+            steps.extend([
+                Action::Wait(60),
+                Action::Shot("p04_on_between"),
+                Action::PixelPerfect(false),
+                Action::Wait(5),
+                Action::Shot("p03_off_between"),
+                Action::PixelPerfect(true),
+                Action::WholeZoom(true),
+                Action::Wait(5),
+                Action::Shot("p05_whole"),
+                Action::WholeZoom(false),
+                Action::Focus(ROOM_GYM),
+                Action::Wait(4),
+                Action::Shot("p06_gliding"),
+                Action::Exit,
+            ]);
+            steps
+        }
         // A bigger UI: tooltips, the pet card, flying items and the bag all
         // still line up with the cursor.
         "uiscale" => vec![
