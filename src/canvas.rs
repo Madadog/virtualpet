@@ -111,13 +111,14 @@ pub fn magnification(scale: f32) -> u32 {
     if scale >= 1.0 { 1 } else { (1.0 / scale).round().max(1.0) as u32 }
 }
 
-/// The canvas size for a `window` at magnification `m`: enough to cover it,
-/// a pixel spare all round for the shift, and even, so its middle falls
-/// between pixels like the window's.
-pub fn canvas_size(window: UVec2, m: f32) -> UVec2 {
-    // A hair off, so a whole magnification doesn't round up a pixel.
-    let cover = (window.as_vec2() / m - 1e-3).ceil().as_uvec2();
-    (cover + UVec2::splat(2)).map(|v| v.div_ceil(2) * 2)
+/// The canvas size for a `window`: enough to cover it at one to one (and so
+/// at any magnification), a pixel spare all round for the shift, and even,
+/// so its middle falls between pixels like the window's. It doesn't follow
+/// the zoom: a canvas camera only sees its canvas has been resized a couple
+/// of frames late, drawing those frames as if it hadn't, so resizing as the
+/// zoom passed each whole magnification made the view jump.
+pub fn canvas_size(window: UVec2) -> UVec2 {
+    (window + UVec2::splat(2)).map(|v| v.div_ceil(2) * 2)
 }
 
 /// With whole-step zoom on, holds the world camera's zoom to a whole
@@ -163,30 +164,41 @@ fn follow(
     mut present_cam: Query<&mut Camera, (With<PresentCamera>, Without<CameraController>, Without<CanvasCamera>)>,
     mut sprite: Query<(&mut Sprite, &mut Transform, &mut Visibility), (With<CanvasSprite>, Without<Camera>)>,
 ) {
-    let on = settings.pixel_perfect;
     let (Ok((mut world, world_tf)), Ok((mut cam, mut cam_tf)), Ok(mut present), Ok((mut sprite, mut sprite_tf, mut vis))) =
         (world_cam.single_mut(), canvas_cam.single_mut(), present_cam.single_mut(), sprite.single_mut())
     else {
         return;
     };
+    let Ok(window) = windows.single() else {
+        return;
+    };
+    let win = window.physical_size();
+    let size = canvas_size(win);
+    if settings.pixel_perfect
+        && let Some(image) = images.get(&canvas.0)
+        && image.size() != size
+        && let Some(mut image) = images.get_mut(&canvas.0)
+    {
+        image.resize(Extent3d { width: size.x, height: size.y, depth_or_array_layers: 1 });
+    }
+    if cam.is_active != settings.pixel_perfect {
+        cam.is_active = settings.pixel_perfect;
+    }
+    // Shown once the canvas camera has caught up with the canvas's size (see
+    // [`canvas_size`]); till then the world camera draws as usual.
+    let on = settings.pixel_perfect && cam.physical_target_size() == Some(size);
     // Who draws the world to the window, and whether the window's cleared
     // under the UI.
     if matches!(world.output_mode, CameraOutputMode::Skip) != on {
         world.output_mode = if on { CameraOutputMode::Skip } else { CameraOutputMode::default() };
     }
-    if cam.is_active != on {
-        cam.is_active = on;
-    }
     if matches!(present.clear_color, ClearColorConfig::None) == on {
         present.clear_color = if on { ClearColorConfig::Default } else { ClearColorConfig::None };
     }
     vis.set_if_neq(if on { Visibility::Inherited } else { Visibility::Hidden });
-    if !on {
+    if !settings.pixel_perfect {
         return;
     }
-    let Ok(window) = windows.single() else {
-        return;
-    };
     let scale = world_tf.scale.x;
     // How many window pixels a canvas pixel covers: the camera's own zoom,
     // or (with whole-step zoom, which has held it there) a whole number.
@@ -198,16 +210,6 @@ fn follow(
     } else {
         1.0 / scale
     };
-    let win = window.physical_size();
-    // Sized for the whole magnification below, so it isn't resized every
-    // frame the zoom glides (a bigger canvas just spills off the window).
-    let size = canvas_size(win, m.floor().max(1.0));
-    if let Some(image) = images.get(&canvas.0)
-        && image.size() != size
-        && let Some(mut image) = images.get_mut(&canvas.0)
-    {
-        image.resize(Extent3d { width: size.x, height: size.y, depth_or_array_layers: 1 });
-    }
     // Whole canvas pixels; zoomed out, the camera's own zoom.
     let (snapped, canvas_scale) = if scale < 1.0 {
         (world_tf.translation.truncate().round(), 1.0)
@@ -245,10 +247,9 @@ mod tests {
 
     #[test]
     fn the_canvas_covers_the_window_and_is_even() {
-        for (win, m) in [(UVec2::new(640, 480), 2.0), (UVec2::new(641, 479), 3.0), (UVec2::new(800, 600), 4.0), (UVec2::new(640, 480), 1.0), (UVec2::new(640, 480), 2.7)] {
-            let size = canvas_size(win, m);
-            let shown = size.as_vec2() * m;
-            assert!(shown.x >= win.x as f32 + 2.0 * m && shown.y >= win.y as f32 + 2.0 * m, "{win} {m}: {size}");
+        for win in [UVec2::new(640, 480), UVec2::new(641, 479), UVec2::new(800, 600)] {
+            let size = canvas_size(win);
+            assert!(size.x >= win.x + 2 && size.y >= win.y + 2, "{win}: {size}");
             assert_eq!(size % 2, UVec2::ZERO);
         }
     }
